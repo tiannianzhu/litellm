@@ -7,6 +7,7 @@ import { useTranslation } from "react-i18next";
 
 import { Team } from "@/components/key_team_helpers/key_list";
 import { DataTable } from "@/components/shared/DataTable";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 
 import { getHealthChecksTableColumns, type HealthCheckData, type HealthStatus } from "./HealthChecksTableColumns";
 
@@ -58,6 +59,7 @@ export function HealthChecksTable({
 }: HealthChecksTableProps) {
   const { t } = useTranslation();
   const [sorting, setSorting] = useState<SortingState>([]);
+  const controlPlane = useControlPlane();
 
   const columns = useMemo(() => {
     const columnDeps = {
@@ -69,8 +71,19 @@ export function HealthChecksTable({
       onSelectModel,
       teams,
     };
-    return getHealthChecksTableColumns(columnDeps, t);
-  }, [modelHealthStatuses, getDisplayModelName, onRunHealthCheck, onShowError, onShowSuccess, onSelectModel, teams, t]);
+    const columns = getHealthChecksTableColumns(columnDeps, t);
+    return controlPlane ? columns.filter((column) => column.id !== "vllm_queue") : columns;
+  }, [
+    modelHealthStatuses,
+    getDisplayModelName,
+    onRunHealthCheck,
+    onShowError,
+    onShowSuccess,
+    onSelectModel,
+    teams,
+    t,
+    controlPlane,
+  ]);
 
   return (
     <DataTable
