@@ -123,13 +123,24 @@ export function LogDetailsDrawer({
 }: LogDetailsDrawerProps) {
   const { t } = useTranslation();
   const isSessionMode = Boolean(sessionId);
-  const [selectedSessionRequestId, setSelectedSessionRequestId] = useState<string | null>(null);
-  const [sessionSortMode, setSessionSortMode] = useState<SessionLogSortMode>("duration");
+  const [localSelection, setLocalSelection] = useState<{
+    log: LogEntry;
+    entryId: string | undefined;
+    sessionId: string | null | undefined;
+    accessToken: string | null | undefined;
+  } | null>(null);
+  const [sessionSortMode, setSessionSortMode] = useState<SessionLogSortMode>("start_time");
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [copiedLeftPanelId, setCopiedLeftPanelId] = useState(false);
+  const entryId = logEntry?.request_id;
+  if (localSelection) {
+    const sameEntry = localSelection.entryId === entryId && localSelection.sessionId === sessionId;
+    if (!sameEntry || localSelection.accessToken !== accessToken) setLocalSelection(null);
+  }
+  const selectedLog = onSelectLog ? logEntry : localSelection?.log ?? logEntry;
 
   const { data: sessionData } = useQuery({
-    queryKey: ["sessionLogs", sessionId],
+    queryKey: ["sessionLogs", sessionId, accessToken],
     queryFn: async () => {
       if (!sessionId || !accessToken) return { logs: [] as LogEntry[], total: 0 };
 
@@ -179,69 +190,45 @@ export function LogDetailsDrawer({
   const sessionTotalCount = sessionData?.total ?? sessionLogs.length;
   const sessionTruncated = sessionTotalCount > sessionLogs.length;
 
-  // Default selection for a freshly opened session: the most recent log (latest
-  // startTime). The list is ordered by the selected sort mode, so the latest
-  // log by time is not necessarily sessionLogs[0]; compute it explicitly.
-  // A clicked/remembered log still wins over this default.
-  const mostRecentLog = useMemo<LogEntry | null>(
-    () =>
-      sessionLogs.reduce<LogEntry | null>(
-        (latest, row) =>
-          !latest || new Date(row.startTime).getTime() > new Date(latest.startTime).getTime() ? row : latest,
-        null,
-      ),
-    [sessionLogs],
-  );
-
   const currentLog = useMemo(() => {
-    if (!isSessionMode) return logEntry;
-    if (!sessionLogs.length) return null;
-    const fallbackLog = mostRecentLog ?? sessionLogs[0];
-    if (selectedSessionRequestId) {
-      return sessionLogs.find((row) => row.request_id === selectedSessionRequestId) || fallbackLog;
-    }
-    if (logEntry?.request_id) {
-      const clickedLog = sessionLogs.find((row) => row.request_id === logEntry.request_id);
-      return clickedLog || fallbackLog;
-    }
-    return fallbackLog;
-  }, [isSessionMode, logEntry, selectedSessionRequestId, sessionLogs, mostRecentLog]);
+    if (!isSessionMode) return selectedLog;
+    if (selectedLog) return sessionLogs.find((row) => row.request_id === selectedLog.request_id) ?? selectedLog;
+    return sessionLogs.reduce<LogEntry | null>(
+      (latest, row) =>
+        !latest || new Date(row.startTime).getTime() > new Date(latest.startTime).getTime() ? row : latest,
+      null,
+    );
+  }, [isSessionMode, selectedLog, sessionLogs]);
 
-  useEffect(() => {
-    if (!isSessionMode || !sessionLogs.length) return;
-    if (!selectedSessionRequestId || !sessionLogs.some((row) => row.request_id === selectedSessionRequestId)) {
-      const fallbackRequestId =
-        logEntry?.request_id && sessionLogs.some((row) => row.request_id === logEntry.request_id)
-          ? logEntry.request_id
-          : (mostRecentLog ?? sessionLogs[0]).request_id;
-      setSelectedSessionRequestId(fallbackRequestId);
+  const selectDrawerLog = (log: LogEntry) => {
+    if (onSelectLog) {
+      onSelectLog(log);
+    } else {
+      const selection = { log, entryId, sessionId, accessToken };
+      setLocalSelection(selection);
     }
-  }, [isSessionMode, logEntry, selectedSessionRequestId, sessionLogs, mostRecentLog]);
+  };
 
   // Reset transient UI state when the drawer opens or closes.
   useEffect(() => {
     if (open) {
       setIsSidebarCollapsed(false);
     } else {
-      if (isSessionMode) setSelectedSessionRequestId(null);
-      setSessionSortMode("duration");
+      setLocalSelection(null);
+      setSessionSortMode("start_time");
       setCopiedLeftPanelId(false);
     }
-  }, [open, isSessionMode]);
+  }, [open]);
 
   // Keyboard navigation
-  const { selectNextLog, selectPreviousLog } = useKeyboardNavigation({
+  const keyboardNavigation = {
     isOpen: open,
     currentLog,
     allLogs: isSessionMode ? sessionLogs : allLogs,
     onClose,
-    onSelectLog: (selected) => {
-      if (isSessionMode) {
-        setSelectedSessionRequestId(selected.request_id);
-      }
-      onSelectLog?.(selected);
-    },
-  });
+    onSelectLog: selectDrawerLog,
+  };
+  const { selectNextLog, selectPreviousLog } = useKeyboardNavigation(keyboardNavigation);
 
   // Lazy-load log details (messages/response) only when drawer is open.
   // This fetches data for a single log on-demand instead of prefetching all 50.
@@ -310,8 +297,8 @@ export function LogDetailsDrawer({
         className="gap-0 overflow-hidden p-0 data-[side=right]:w-[60%] data-[side=right]:sm:max-w-none"
       >
         <SheetTitle className="sr-only">
-          {logEntry?.request_id
-            ? t("logs.detail.drawer.titleWithId", { id: logEntry.request_id })
+          {currentLog.request_id
+            ? t("logs.detail.drawer.titleWithId", { id: currentLog.request_id })
             : t("logs.detail.drawer.title")}
         </SheetTitle>
         <div className="flex relative h-full">
@@ -394,11 +381,11 @@ export function LogDetailsDrawer({
                     onValueChange={(value) => setSessionSortMode(value as SessionLogSortMode)}
                   >
                     <TabsList className="w-full">
-                      <TabsTrigger value="duration" className="text-[11px]">
-                        {t("logs.detail.drawer.sortDuration")}
-                      </TabsTrigger>
                       <TabsTrigger value="start_time" className="text-[11px]">
                         {t("logs.detail.drawer.sortStartTime")}
+                      </TabsTrigger>
+                      <TabsTrigger value="duration" className="text-[11px]">
+                        {t("logs.detail.drawer.sortDuration")}
                       </TabsTrigger>
                     </TabsList>
                   </Tabs>
@@ -425,10 +412,7 @@ export function LogDetailsDrawer({
                             <TraceEventRow
                               row={row}
                               isSelected={row.request_id === currentLog.request_id}
-                              onClick={() => {
-                                setSelectedSessionRequestId(row.request_id);
-                                onSelectLog?.(row);
-                              }}
+                              onClick={() => selectDrawerLog(row)}
                             />
                           </div>
                         );
@@ -442,7 +426,7 @@ export function LogDetailsDrawer({
                         key={row.request_id}
                         row={row}
                         isSelected={row.request_id === currentLog.request_id}
-                        onClick={() => onSelectLog?.(row)}
+                        onClick={() => selectDrawerLog(row)}
                       />
                     ))}
                   </div>

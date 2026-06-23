@@ -26,8 +26,11 @@ export function InputCard({ messages, promptTokens, inputCost }: InputCardProps)
     return null;
   }
 
-  // Separate system, history, and last message
-  const systemMessage = messages.find((m) => m.role === "system");
+  const systemContent = messages
+    .filter((message) => message.role === "system")
+    .map((message) => message.content)
+    .filter(Boolean)
+    .join("\n\n");
   const nonSystemMessages = messages.filter((m) => m.role !== "system");
   const lastMessage = nonSystemMessages.length > 0 ? nonSystemMessages[nonSystemMessages.length - 1] : null;
   const historyMessages = nonSystemMessages.slice(0, -1);
@@ -55,13 +58,8 @@ export function InputCard({ messages, promptTokens, inputCost }: InputCardProps)
         style={{ maxHeight: isCollapsed ? "0px" : "10000px", opacity: isCollapsed ? 0 : 1 }}
       >
         <div className="px-4 py-3">
-          {/* System Message - Collapsible with arrow */}
-          {systemMessage && (
-            <CollapsibleMessage
-              label={systemMessage.role.toUpperCase()}
-              content={systemMessage.content}
-              defaultExpanded={!!(systemMessage.content && systemMessage.content.length < 200)}
-            />
+          {systemContent && (
+            <CollapsibleMessage label="SYSTEM" content={systemContent} defaultExpanded={systemContent.length < 200} />
           )}
 
           {/* History - Tree style, collapsed by default */}
@@ -72,6 +70,7 @@ export function InputCard({ messages, promptTokens, inputCost }: InputCardProps)
             <SimpleMessageBlock
               label={lastMessage.role.toUpperCase()}
               content={lastMessage.content}
+              contentBlocks={lastMessage.contentBlocks}
               toolCalls={lastMessage.toolCalls}
             />
           )}

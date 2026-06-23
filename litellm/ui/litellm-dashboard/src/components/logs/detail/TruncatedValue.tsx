@@ -20,7 +20,7 @@ export function TruncatedValue({ value, maxWidth = 180 }: TruncatedValueProps) {
       <Tooltip>
         <TooltipTrigger
           render={
-            <span className="inline-flex items-center gap-1 align-bottom">
+            <span role="group" aria-label={value} className="inline-flex items-center gap-1 align-baseline">
               <span className="truncate text-xs [font-family:monospace]" style={{ maxWidth }}>
                 {value}
               </span>
