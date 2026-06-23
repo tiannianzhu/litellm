@@ -1,5 +1,5 @@
 import { copyToClipboard } from "@/utils/dataUtils";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { Check, ChevronDown, ChevronRight, CircleAlert, Copy, Info } from "lucide-react";
 import { useRequestLogTimeZone } from "../request/RequestLogTimeZone";
 import moment from "moment";
@@ -83,8 +83,9 @@ export function LogDetailContent({
 
   const hasRequest = checkHasMessages(rawRequest) || checkHasMessages(logEntry.messages);
   const hasResponse = checkHasResponse(logEntry.response);
+  const hasLogData = hasRequest || hasResponse || hasError;
   // Don't show "missing data" warning while details are still loading
-  const missingData = !hasRequest && !hasResponse && !hasError && !isLoadingDetails;
+  const missingData = !hasLogData && !isLoadingDetails;
 
   // Guardrail data
   const guardrailInfo = metadata?.guardrail_information;
@@ -184,6 +185,18 @@ export function LogDetailContent({
                   <GuardrailLabel label={primaryGuardrailLabel} maskedCount={totalMaskedEntities} />
                 </DescriptionItem>
               )}
+              <div
+                role="group"
+                aria-label={t("logs.detail.content.endUser")}
+                className="col-span-2 grid grid-cols-2 gap-x-4"
+              >
+                <DescriptionItem label={t("logs.detail.content.endUserId")}>
+                  <TruncatedValue value={logEntry.end_user} />
+                </DescriptionItem>
+                <DescriptionItem label={t("logs.detail.content.endUserAlias")}>
+                  <TruncatedValue value={logEntry.end_user_alias} />
+                </DescriptionItem>
+              </div>
             </DescriptionList>
           </CardContent>
         </Card>
@@ -285,9 +298,12 @@ function DescriptionList({ children }: { children: React.ReactNode }) {
 }
 
 function DescriptionItem({ label, children }: { label: React.ReactNode; children: React.ReactNode }) {
+  const labelId = useId();
   return (
-    <div className="flex min-w-0 flex-wrap items-start gap-x-2 gap-y-0.5">
-      <span className="shrink-0 text-muted-foreground after:content-[':']">{label}</span>
+    <div role="group" aria-labelledby={labelId} className="flex min-w-0 flex-wrap items-start gap-x-2 gap-y-0.5">
+      <span id={labelId} className="shrink-0 text-muted-foreground after:content-[':']">
+        {label}
+      </span>
       <span className="min-w-0 break-words">{children}</span>
     </div>
   );
