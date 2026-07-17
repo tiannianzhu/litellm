@@ -391,6 +391,9 @@ def native_messages_config(
     )
 
 
+_native_messages_config: Final = native_messages_config
+
+
 async def _proxy_classifies(model: str, safeguards: object, native_config: BaseAnthropicMessagesConfig | None) -> bool:
     if not proxy_serves_safeguards(safeguards):
         return False
