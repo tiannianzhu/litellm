@@ -6,6 +6,7 @@ import { Trans, useTranslation } from "react-i18next";
 import type { AutoRouterDeployment } from "@/app/(dashboard)/hooks/models/useModels";
 import { useAutoRouters } from "@/app/(dashboard)/hooks/models/useModels";
 import AdvancedDatePicker from "@/components/shared/advanced_date_picker";
+import { utcRelativeTimeOptions } from "@/components/shared/date_range_presets";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -425,7 +426,7 @@ export const AutoRouterUsageView: React.FC<AutoRouterBenchmarksTabProps> = ({
           )}
         </div>
         <div className="flex w-full flex-col gap-3 sm:w-auto sm:flex-row sm:items-center">
-          <AdvancedDatePicker value={dateValue} onValueChange={onDateChange} />
+          <AdvancedDatePicker value={dateValue} onValueChange={onDateChange} options={utcRelativeTimeOptions} />
           <div className="w-full sm:w-64">
             <Select value={selectedKey} onValueChange={(value: string | null) => setSelectedKey(value ?? ALL_ROUTERS)}>
               <SelectTrigger className="w-full">

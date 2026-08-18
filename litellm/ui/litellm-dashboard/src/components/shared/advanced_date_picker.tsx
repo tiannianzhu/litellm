@@ -19,17 +19,20 @@ interface AdvancedDatePickerProps {
   showTimeRange?: boolean;
   align?: "left" | "right";
   compact?: boolean;
+  inToolbar?: boolean;
   presets?: readonly RelativeTimeOption[];
   maxRangeDays?: number;
+  options?: readonly RelativeTimeOption[];
+  timeZoneLabel?: string;
 }
 
 export function matchRelativeTimeOption(
   value: DateRangePickerValue,
-  presets: readonly RelativeTimeOption[] = relativeTimeOptions,
+  options: readonly RelativeTimeOption[] = relativeTimeOptions,
 ): RelativeTimeOption | undefined {
   const { from, to } = value;
   if (!from || !to) return undefined;
-  return presets.find((option) => {
+  return options.find((option) => {
     const optionRange = option.getValue();
     return moment(from).isSame(optionRange.from, "day") && moment(to).isSame(optionRange.to, "day");
   });
@@ -47,11 +50,15 @@ const AdvancedDatePicker: React.FC<AdvancedDatePickerProps> = ({
   showTimeRange = true,
   align = "right",
   compact = false,
-  presets = relativeTimeOptions,
+  inToolbar = false,
+  presets,
+  options = presets ?? relativeTimeOptions,
   maxRangeDays,
+  timeZoneLabel,
 }) => {
   const { t, i18n } = useTranslation();
   const language = i18n.resolvedLanguage ?? i18n.language;
+  const useToolbarLayout = inToolbar && !compact;
   const inputId = useId();
   const [isOpen, setIsOpen] = useState(false);
   const [tempValue, setTempValue] = useState<DateRangePickerValue>(value);
@@ -66,8 +73,8 @@ const AdvancedDatePicker: React.FC<AdvancedDatePickerProps> = ({
 
   const getMatchingOption = useCallback(
     (currentValue: DateRangePickerValue): string | null =>
-      matchRelativeTimeOption(currentValue, presets)?.shortLabel ?? null,
-    [presets],
+      matchRelativeTimeOption(currentValue, options)?.shortLabel ?? null,
+    [options],
   );
 
   // Update selected option when value changes
@@ -279,10 +286,27 @@ const AdvancedDatePicker: React.FC<AdvancedDatePickerProps> = ({
 
   return (
     <div
-      className={cn("flex items-center gap-3", compact && "w-full min-w-0 flex-col items-stretch gap-1.5", className)}
+      className={cn(
+        "flex items-center gap-3",
+        compact && "w-full min-w-0 flex-col items-stretch gap-1.5",
+        useToolbarLayout && "items-start",
+        className,
+      )}
     >
-      {label && <p className="text-sm font-medium text-foreground whitespace-nowrap">{label}</p>}
-      <div className={cn("relative", compact && "w-full min-w-0")} ref={dropdownRef}>
+      {label && (
+        <p
+          className={cn(
+            "text-sm font-medium text-foreground whitespace-nowrap",
+            useToolbarLayout && "flex h-9 items-center",
+          )}
+        >
+          {label}
+        </p>
+      )}
+      <div
+        className={cn("relative", compact && "w-full min-w-0", useToolbarLayout && "max-w-full min-w-0")}
+        ref={dropdownRef}
+      >
         {/* Main input display */}
         <button
           type="button"
@@ -291,6 +315,7 @@ const AdvancedDatePicker: React.FC<AdvancedDatePickerProps> = ({
           className={cn(
             "px-3 py-2 text-sm text-left border border-border rounded-md bg-card cursor-pointer hover:border-ring focus:border-info focus:ring-1 focus:ring-ring",
             compact ? "w-full min-w-0" : "w-[300px]",
+            useToolbarLayout && "h-9 max-w-full py-0",
           )}
           onClick={() => setIsOpen(!isOpen)}
         >
@@ -311,6 +336,7 @@ const AdvancedDatePicker: React.FC<AdvancedDatePickerProps> = ({
             </svg>
           </span>
         </button>
+        {timeZoneLabel && <p className="mt-1 text-xs text-muted-foreground">{timeZoneLabel}</p>}
 
         {/* Dropdown panel */}
         {isOpen && (
@@ -332,7 +358,7 @@ const AdvancedDatePicker: React.FC<AdvancedDatePickerProps> = ({
                   </span>
                 </div>
                 <div className={cn("overflow-y-auto", compact ? "grid h-auto grid-cols-2" : "h-[350px]")}>
-                  {presets.map((option) => {
+                  {options.map((option) => {
                     const isSelected = selectedOption === option.shortLabel;
                     return (
                       <button
