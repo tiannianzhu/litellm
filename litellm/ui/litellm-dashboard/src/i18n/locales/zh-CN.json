@@ -4351,6 +4351,7 @@
     },
     "usage": {
       "perDay": "每日",
+      "groupedByBusinessDay": "费用按业务日汇总",
       "savings": {
         "drivers": {
           "compression": "压缩",
@@ -4421,7 +4422,7 @@
       "retry": "重试",
       "empty": "此时间范围内无匹配的提示词缓存请求",
       "columns": {
-        "request": "请求",
+        "request": "请求 · 北京时间",
         "model": "模型",
         "injection": "LiteLLM 注入",
         "cacheReads": "缓存读取",
@@ -9446,6 +9447,7 @@
       "label": "键盘快捷键"
     },
     "advancedDatePicker": {
+      "beijingTimeZone": "北京时间（Asia/Shanghai）",
       "selectTimeRange": "选择时间范围",
       "invalidDateFormat": "日期格式无效",
       "endBeforeStart": "结束日期不能早于开始日期",
@@ -9633,7 +9635,7 @@
       "perDay": "每日",
       "runningTotal": "累计节省费用",
       "savedInterval": "{{interval}}节省",
-      "rangeUtc": "{{range}}（UTC）",
+      "rangeBeijing": "{{range}}（北京时间）",
       "bucketedByUtc": "费用按 UTC 日期汇总",
       "unavailable": "此范围的节省费用数据暂不可用，请更换日期范围或重新打开此标签页。",
       "title": "节省费用",
@@ -16050,7 +16052,7 @@
       "retryModels": "重新加载模型明细",
       "footnote": {
         "scoped": "按所选精确时间范围内保留的请求日志统计。",
-        "allUsers": "全部用户的总量按所选 UTC 日期的每日汇总统计，按人员筛选则使用精确时间范围。缓存值为已上报数量。",
+        "allUsers": "全部用户的总量按所选日期的每日汇总统计，按人员筛选则使用北京时间对应的日期。缓存值为已上报数量。",
         "spend": "费用以 LiteLLM 记录为准。"
       }
     },

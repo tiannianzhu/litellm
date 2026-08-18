@@ -14,6 +14,7 @@ import UsageTab from "./UsageTab";
 import PromptCompressionTab from "./PromptCompressionTab";
 import PromptCachingTab from "./PromptCachingTab";
 import AutoRouterBenchmarksTab from "./AutoRouterBenchmarksTab";
+import { useAutoRouterDateRange } from "./useAutoRouterBenchmarks";
 import { useDailyActivityRange } from "./useDailyActivityRange";
 import { useVisitedUrlTabs } from "./useVisitedUrlTabs";
 import {
@@ -31,6 +32,7 @@ interface CostOptimizationViewProps {
 const CostOptimizationView: React.FC<CostOptimizationViewProps> = ({ accessToken, userId, userRole }) => {
   const { t } = useTranslation();
   const activity = useDailyActivityRange(accessToken, userId, userRole);
+  const autoRouterActivity = useAutoRouterDateRange();
   const canViewProxyWideCostData = useCan("viewProxyWideCostData");
   const [requestedTab, setRequestedTab] = useUrlTab(COST_OPTIMIZATION_TABS, DEFAULT_COST_OPTIMIZATION_TAB);
   const activeTab = visibleCostOptimizationTab(requestedTab, canViewProxyWideCostData);
@@ -103,7 +105,7 @@ const CostOptimizationView: React.FC<CostOptimizationViewProps> = ({ accessToken
             <PromptCachingTab accessToken={accessToken} activity={activity} />
           </TabsContent>
           <TabsContent value="autorouter-usage" keepMounted={visitedTabs.includes("autorouter-usage")}>
-            <AutoRouterBenchmarksTab accessToken={accessToken} activity={activity} />
+            <AutoRouterBenchmarksTab accessToken={accessToken} activity={autoRouterActivity} />
           </TabsContent>
         </>
       )}

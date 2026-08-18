@@ -4351,6 +4351,7 @@
     },
     "usage": {
       "perDay": "Per day",
+      "groupedByBusinessDay": "Spend is grouped by business day",
       "savings": {
         "drivers": {
           "compression": "Compression",
@@ -4421,7 +4422,7 @@
       "retry": "Retry",
       "empty": "No matching prompt caching requests in this range",
       "columns": {
-        "request": "Request",
+        "request": "Request · Beijing time",
         "model": "Model",
         "injection": "LiteLLM injection",
         "cacheReads": "Cache reads",
@@ -9455,6 +9456,7 @@
       "label": "Keyboard shortcuts"
     },
     "advancedDatePicker": {
+      "beijingTimeZone": "Beijing time (Asia/Shanghai)",
       "selectTimeRange": "Select Time Range",
       "invalidDateFormat": "Invalid date format",
       "endBeforeStart": "End date cannot be before start date",
@@ -9642,7 +9644,7 @@
       "perDay": "Per day",
       "runningTotal": "Running total saved",
       "savedInterval": "Saved {{interval}}",
-      "rangeUtc": "{{range}} (UTC)",
+      "rangeBeijing": "{{range}} (Beijing time)",
       "bucketedByUtc": "Spend is bucketed by UTC day",
       "unavailable": "Savings are unavailable for this range. Try another date range or reopen this tab.",
       "title": "Savings",
@@ -16135,7 +16137,7 @@
       "retryModels": "Retry model breakdown",
       "footnote": {
         "scoped": "Based on retained request logs within the exact selected time range.",
-        "allUsers": "All-user totals use UTC daily aggregates for the selected dates. Filtering by person uses the exact selected times. Cache values are reported counts.",
+        "allUsers": "All-user totals use daily aggregates for the selected dates. Filtering by person uses Beijing dates. Cache values are reported counts.",
         "spend": "Spend is the cost recorded by LiteLLM."
       }
     },

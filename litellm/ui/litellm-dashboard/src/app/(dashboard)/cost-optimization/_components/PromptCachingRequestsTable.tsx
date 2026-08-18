@@ -19,11 +19,20 @@ import type { paths } from "@/lib/http/schema";
 import { formatNumberWithCommas } from "@/utils/dataUtils";
 import { uiHref } from "@/utils/uiHref";
 import { usd } from "./costOptimizationUtils";
-import { benchmarksWindow as activityWindow } from "./useAutoRouterBenchmarks";
+import { BEIJING_TIME_ZONE, beijingDayBounds } from "@/components/shared/date_range_presets";
 import type { DateRange } from "./useDailyActivityRange";
 
 const REQUESTS_PATH = "/cost_optimization/prompt_caching/requests";
 const PAGE_SIZE_OPTIONS = [10, 25, 50, 100];
+const BEIJING_TIMESTAMP_OPTIONS: Intl.DateTimeFormatOptions = {
+  year: "numeric",
+  month: "numeric",
+  day: "numeric",
+  hour: "numeric",
+  minute: "numeric",
+  second: "numeric",
+  timeZone: BEIJING_TIME_ZONE,
+};
 type RequestsEndpoint = paths[typeof REQUESTS_PATH]["get"];
 type RequestsResponse = RequestsEndpoint["responses"][200]["content"]["application/json"];
 type RequestsQuery = NonNullable<RequestsEndpoint["parameters"]["query"]>;
@@ -37,13 +46,17 @@ interface PromptCachingRequestsTableProps {
   dateValue: DateRange;
 }
 
+function requestWindow({ from, to }: DateRange) {
+  if (!from || !to) return { startDate: "", endDate: "" };
+  const bounds = beijingDayBounds(from, to);
+  return { startDate: bounds.from.toISOString(), endDate: bounds.to.toISOString() };
+}
+
 export default function PromptCachingRequestsTable({ accessToken, dateValue }: PromptCachingRequestsTableProps) {
   const { t, i18n: locale } = useTranslation();
   const [filter, setFilter] = useQueryState("requests_filter", requestFilterParser);
   const [pageSize, setPageSize] = useState(10);
-  const window = activityWindow(dateValue, new Date());
-  const startDate = window.start_date ? `${window.start_date}T00:00:00.000Z` : "";
-  const endDate = window.end_date ? `${window.end_date}T23:59:59.999Z` : "";
+  const { startDate, endDate } = requestWindow(dateValue);
   const scope = JSON.stringify([accessToken, startDate, endDate, filter, pageSize]);
   const [pagination, setPagination] = useState<{ scope: string; cursors: readonly RequestCursor[] }>({
     scope,
@@ -158,7 +171,7 @@ export default function PromptCachingRequestsTable({ accessToken, dateValue }: P
                           {request.request_id}
                         </Link>
                         <time dateTime={request.start_time} className="mt-1 block text-xs text-muted-foreground">
-                          {displayTimestamp(new Date(request.start_time), locale.language)}
+                          {displayTimestamp(new Date(request.start_time), locale.language, BEIJING_TIMESTAMP_OPTIONS)}
                         </time>
                       </TableCell>
                       <TableCell>
