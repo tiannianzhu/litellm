@@ -78,6 +78,65 @@ describe("AdvancedDatePicker", () => {
     expect(screen.getByText("Custom Label")).toBeInTheDocument();
   });
 
+  it("uses the supplied presets and displays their time zone", () => {
+    const customRange = { from: new Date(2026, 11, 26), to: new Date(2027, 0, 1, 23, 59, 59, 999) };
+    const presets = [
+      {
+        label: "shared.dateRangePresets.last7Days",
+        shortLabel: "7d",
+        settingValue: "last_7_days",
+        getValue: () => customRange,
+      },
+    ] as const;
+    render(
+      <AdvancedDatePicker
+        value={defaultValue}
+        onValueChange={mockOnValueChange}
+        presets={presets}
+        timeZoneLabel="Beijing time (Asia/Shanghai)"
+      />,
+    );
+
+    expect(screen.getByText("Beijing time (Asia/Shanghai)")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    fireEvent.click(screen.getByRole("button", { name: /Last 7 days/ }));
+    expect(screen.getByLabelText("Start date")).toHaveValue("2026-12-26");
+    expect(screen.getByLabelText("End date")).toHaveValue("2027-01-01");
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    expect(mockOnValueChange).toHaveBeenNthCalledWith(1, customRange, "7d");
+  });
+
+  it("uses presets with the date-only range limit and applies an allowed range once", () => {
+    const range = { from: new Date(2025, 0, 10), to: new Date(2025, 0, 13, 23, 59, 59, 999) };
+    const presets = [
+      {
+        label: "shared.dateRangePresets.last7Days" as const,
+        shortLabel: "7d",
+        settingValue: "last_7_days",
+        getValue: () => range,
+      },
+    ];
+    render(
+      <AdvancedDatePicker
+        value={defaultValue}
+        onValueChange={mockOnValueChange}
+        presets={presets}
+        maxRangeDays={3}
+        showTimeRange={false}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    fireEvent.click(screen.getByRole("button", { name: /Last 7 days/ }));
+    expect(screen.getByLabelText("Start date")).toHaveValue("2025-01-10");
+    fireEvent.change(screen.getByLabelText("End date"), { target: { value: "2025-01-14" } });
+    expect(screen.getByRole("button", { name: "Apply" })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("End date"), { target: { value: "2025-01-13" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    expect(mockOnValueChange).toHaveBeenCalledTimes(1);
+    expect(mockOnValueChange).toHaveBeenCalledWith(range, null);
+  });
+
   it("should display formatted date range", () => {
     const { container } = render(<AdvancedDatePicker value={defaultValue} onValueChange={mockOnValueChange} />);
     expect(getTrigger(container)).toHaveTextContent(/\d{1,2} \w{3}, \d{2}:\d{2} - \d{1,2} \w{3}, \d{2}:\d{2}/);
@@ -243,6 +302,34 @@ describe("AdvancedDatePicker", () => {
     await waitFor(() => {
       expect(mockOnValueChange).toHaveBeenNthCalledWith(2, expect.anything(), null);
     });
+  });
+
+  it("keeps a midnight draft until applied and restores the latest range on cancel", () => {
+    const picker = (day: number) => (
+      <AdvancedDatePicker
+        value={{ from: new Date(2026, 10, day), to: new Date(2026, 10, day) }}
+        presetShortLabel="today"
+        onValueChange={mockOnValueChange}
+        showTimeRange={false}
+      />
+    );
+    const { rerender } = render(picker(29));
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    fireEvent.change(screen.getByLabelText("Start date"), { target: { value: "2026-11-10" } });
+    rerender(picker(30));
+    expect(screen.getByLabelText("Start date")).toHaveValue("2026-11-10");
+    expect(screen.getByLabelText("End date")).toHaveValue("2026-11-29");
+    expect(mockOnValueChange).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(screen.getByLabelText("Start date")).toHaveValue("2026-11-30");
+    fireEvent.change(screen.getByLabelText("Start date"), { target: { value: "2026-11-12" } });
+    rerender(picker(31));
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    expect(mockOnValueChange).toHaveBeenCalledWith(
+      { from: new Date(2026, 10, 12), to: new Date(2026, 10, 30, 23, 59, 59, 999) },
+      null,
+    );
   });
 
   it("resets the preset label when the parent switches to a custom range", async () => {

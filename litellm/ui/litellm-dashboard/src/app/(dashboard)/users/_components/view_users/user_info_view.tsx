@@ -110,6 +110,18 @@ const mergeUpdatedUserData = (
     : userData.object_permission,
 });
 
+const fetchTeamDetails = async (accessToken: string, teamIds: readonly string[]): Promise<TeamDisplayInfo[]> =>
+  Promise.all(
+    teamIds.map(async (teamId) => {
+      try {
+        const teamData = await teamInfoCall(accessToken, teamId, { includeMembers: false, keyLimit: 1 });
+        return { team_id: teamId, team_alias: teamData?.team_info?.team_alias || null };
+      } catch {
+        return { team_id: teamId, team_alias: null };
+      }
+    }),
+  );
+
 export default function UserInfoView({
   userId,
   onClose,
@@ -172,19 +184,7 @@ export default function UserInfoView({
         // Fetch team details for display (team aliases)
         if (data.teams && data.teams.length > 0) {
           try {
-            const teamPromises = data.teams.map(async (teamId: string) => {
-              try {
-                const teamData = await teamInfoCall(accessToken, teamId, { includeMembers: false, keyLimit: 1 });
-                return {
-                  team_id: teamId,
-                  team_alias: teamData?.team_info?.team_alias || null,
-                };
-              } catch {
-                return { team_id: teamId, team_alias: null };
-              }
-            });
-            const teams = await Promise.all(teamPromises);
-            setTeamDetails(teams);
+            setTeamDetails(await fetchTeamDetails(accessToken, data.teams));
           } catch {
             // Fall back to just team IDs
             setTeamDetails(data.teams.map((id: string) => ({ team_id: id, team_alias: null })));
@@ -240,15 +240,7 @@ export default function UserInfoView({
       const data = await userGetInfoV2(accessToken, userId);
       setUserData(data);
       if (data.teams && data.teams.length > 0) {
-        const teamPromises = data.teams.map(async (teamId: string) => {
-          try {
-            const teamData = await teamInfoCall(accessToken, teamId, { includeMembers: false, keyLimit: 1 });
-            return { team_id: teamId, team_alias: teamData?.team_info?.team_alias || null };
-          } catch {
-            return { team_id: teamId, team_alias: null };
-          }
-        });
-        setTeamDetails(await Promise.all(teamPromises));
+        setTeamDetails(await fetchTeamDetails(accessToken, data.teams));
       } else {
         setTeamDetails([]);
       }
@@ -281,15 +273,7 @@ export default function UserInfoView({
       const data = await userGetInfoV2(accessToken, userId);
       setUserData(data);
       if (data.teams && data.teams.length > 0) {
-        const teamPromises = data.teams.map(async (teamId: string) => {
-          try {
-            const teamData = await teamInfoCall(accessToken, teamId, { includeMembers: false, keyLimit: 1 });
-            return { team_id: teamId, team_alias: teamData?.team_info?.team_alias || null };
-          } catch {
-            return { team_id: teamId, team_alias: null };
-          }
-        });
-        setTeamDetails(await Promise.all(teamPromises));
+        setTeamDetails(await fetchTeamDetails(accessToken, data.teams));
       } else {
         setTeamDetails([]);
       }

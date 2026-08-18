@@ -9,10 +9,10 @@ import {
   type DailyActivityRequest,
 } from "@/components/UsagePage/dailyActivityApi";
 import { DailyData } from "@/components/UsagePage/types";
+import { presetRange } from "@/components/shared/date_range_presets";
 import { spendScopeUserId } from "@/utils/roles";
 import { useAggregatedDailyActivity } from "@/app/(dashboard)/usage/_components/hooks/useAggregatedDailyActivity";
 
-const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const activityDate = createParser({
   parse: (value) => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
@@ -38,6 +38,7 @@ export interface DailyActivityScope {
 
 export interface DailyActivityRange {
   dateValue: DateRange;
+  isDefaultRange?: boolean;
   onDateChange: (value: DateRange) => void;
   results: DailyData[];
   metadata: DailyActivityMetadata;
@@ -46,23 +47,22 @@ export interface DailyActivityRange {
   scope: DailyActivityScope;
 }
 
-export type ActivityDateRange = Pick<DailyActivityRange, "dateValue" | "onDateChange">;
+export type ActivityDateRange = Pick<DailyActivityRange, "dateValue" | "isDefaultRange" | "onDateChange">;
 
 export const useActivityDateRange = (): ActivityDateRange => {
-  const initialFrom = useMemo(() => new Date(new Date().getTime() - THIRTY_DAYS_MS), []);
-  const initialTo = useMemo(() => new Date(), []);
+  const initialRange = useMemo(() => presetRange("last_30_days"), []);
   const [params, setParams] = useQueryStates(activityDates);
   const dateValue = useMemo<DateRange>(
     () =>
       params.activity_from && params.activity_to && params.activity_from <= params.activity_to
         ? { from: params.activity_from, to: params.activity_to }
-        : { from: initialFrom, to: initialTo },
-    [params.activity_from, params.activity_to, initialFrom, initialTo],
+        : initialRange,
+    [params.activity_from, params.activity_to, initialRange],
   );
   const onDateChange = (value: DateRange) => {
     void setParams({ activity_from: value.from ?? null, activity_to: value.to ?? null });
   };
-  return { dateValue, onDateChange };
+  return { dateValue, isDefaultRange: dateValue === initialRange, onDateChange };
 };
 
 export interface ScopedActivityInput {
@@ -73,7 +73,7 @@ export interface ScopedActivityInput {
 export const useScopedDailyActivityRange = (
   accessToken: string | null,
   scope: ScopedActivityInput,
-  { dateValue, onDateChange }: ActivityDateRange,
+  { dateValue, isDefaultRange, onDateChange }: ActivityDateRange,
 ): DailyActivityRange => {
   const startTime = dateValue.from ?? null;
   const endTime = dateValue.to ?? null;
@@ -88,7 +88,6 @@ export const useScopedDailyActivityRange = (
             endTime,
             entityIds: userId ? [userId] : null,
             apiKey,
-            includeCurrentUtcDay: true,
           }
         : null,
     [accessToken, startTime, endTime, userId, apiKey],
@@ -102,6 +101,7 @@ export const useScopedDailyActivityRange = (
 
   return {
     dateValue,
+    isDefaultRange,
     onDateChange,
     results: toDailyData(data),
     metadata: data.metadata ?? EMPTY_DAILY_ACTIVITY_METADATA,

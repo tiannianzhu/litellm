@@ -19,8 +19,10 @@ interface AdvancedDatePickerProps {
   showTimeRange?: boolean;
   align?: "left" | "right";
   compact?: boolean;
+  inToolbar?: boolean;
   presets?: readonly RelativeTimeOption[];
   maxRangeDays?: number;
+  timeZoneLabel?: string;
 }
 
 export function matchRelativeTimeOption(
@@ -47,13 +49,17 @@ const AdvancedDatePicker: React.FC<AdvancedDatePickerProps> = ({
   showTimeRange = true,
   align = "right",
   compact = false,
+  inToolbar = false,
   presets = relativeTimeOptions,
   maxRangeDays,
+  timeZoneLabel,
 }) => {
   const { t, i18n } = useTranslation();
   const language = i18n.resolvedLanguage ?? i18n.language;
+  const useToolbarLayout = inToolbar && !compact;
   const inputId = useId();
-  const [isOpen, setIsOpen] = useState(false);
+  const [state, setState] = useState<"closed" | "open" | "editing">("closed");
+  const isOpen = state !== "closed";
   const [tempValue, setTempValue] = useState<DateRangePickerValue>(value);
   const [selectedOption, setSelectedOption] = useState<string | null>(null);
   const [pickedPreset, setPickedPreset] = useState<string | null>(null);
@@ -69,12 +75,6 @@ const AdvancedDatePicker: React.FC<AdvancedDatePickerProps> = ({
       matchRelativeTimeOption(currentValue, presets)?.shortLabel ?? null,
     [presets],
   );
-
-  // Update selected option when value changes
-  useEffect(() => {
-    const matchingOption = getMatchingOption(value);
-    setSelectedOption(presetShortLabel ?? matchingOption);
-  }, [value, presetShortLabel, getMatchingOption]);
 
   // Validation logic - simplified for dates only
   const validateDateRange = useCallback(() => {
@@ -102,23 +102,20 @@ const AdvancedDatePicker: React.FC<AdvancedDatePickerProps> = ({
 
   const validation = validateDateRange();
 
-  // Initialize form inputs when component mounts or value changes
   useEffect(() => {
-    if (value.from) {
-      setStartDate(moment(value.from).format("YYYY-MM-DD"));
-    }
-    if (value.to) {
-      setEndDate(moment(value.to).format("YYYY-MM-DD"));
-    }
+    if (state === "editing") return;
+    setStartDate(value.from ? moment(value.from).format("YYYY-MM-DD") : "");
+    setEndDate(value.to ? moment(value.to).format("YYYY-MM-DD") : "");
     setTempValue(value);
-    setPickedPreset(presetShortLabel ?? null);
-  }, [value, presetShortLabel]);
+    setSelectedOption(presetShortLabel ?? getMatchingOption(value));
+    setPickedPreset(presetShortLabel);
+  }, [state, value, presetShortLabel, getMatchingOption]);
 
   // Close dropdown when clicking outside
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
-        setIsOpen(false);
+        setState("closed");
       }
     };
 
@@ -192,14 +189,19 @@ const AdvancedDatePicker: React.FC<AdvancedDatePickerProps> = ({
     return adjustedValue;
   }, []);
 
+  const beginEdit = (preset: string | null) => {
+    setState("editing");
+    setPickedPreset(preset);
+  };
+
   const handleRelativeTimeSelect = (option: RelativeTimeOption) => {
     const { from, to } = option.getValue();
     const newValue = { from, to };
 
     // Update local state to reflect the selection (don't apply immediately)
+    beginEdit(option.shortLabel);
     setTempValue(newValue);
     setSelectedOption(option.shortLabel);
-    setPickedPreset(option.shortLabel);
 
     // Update the form inputs to reflect the selection
     setStartDate(moment(from).format("YYYY-MM-DD"));
@@ -238,7 +240,7 @@ const AdvancedDatePicker: React.FC<AdvancedDatePickerProps> = ({
     if (tempValue.from && tempValue.to && validation.isValid) {
       if (!showTimeRange) {
         onValueChange(adjustDateRange(tempValue), pickedPreset);
-        setIsOpen(false);
+        setState("closed");
         return;
       }
       // First call with immediate value for UI responsiveness
@@ -253,36 +255,33 @@ const AdvancedDatePicker: React.FC<AdvancedDatePickerProps> = ({
         { timeout: 100 },
       );
 
-      setIsOpen(false);
+      setState("closed");
     }
-  };
-
-  const handleCancel = () => {
-    // Reset to original value
-    setTempValue(value);
-
-    // Reset form inputs
-    if (value.from) {
-      setStartDate(moment(value.from).format("YYYY-MM-DD"));
-    }
-    if (value.to) {
-      setEndDate(moment(value.to).format("YYYY-MM-DD"));
-    }
-
-    // Reset selected option
-    const matchingOption = getMatchingOption(value);
-    setSelectedOption(presetShortLabel ?? matchingOption);
-    setPickedPreset(presetShortLabel ?? null);
-
-    setIsOpen(false);
   };
 
   return (
     <div
-      className={cn("flex items-center gap-3", compact && "w-full min-w-0 flex-col items-stretch gap-1.5", className)}
+      className={cn(
+        "flex items-center gap-3",
+        compact && "w-full min-w-0 flex-col items-stretch gap-1.5",
+        useToolbarLayout && "items-start",
+        className,
+      )}
     >
-      {label && <p className="text-sm font-medium text-foreground whitespace-nowrap">{label}</p>}
-      <div className={cn("relative", compact && "w-full min-w-0")} ref={dropdownRef}>
+      {label && (
+        <p
+          className={cn(
+            "text-sm font-medium text-foreground whitespace-nowrap",
+            useToolbarLayout && "flex h-9 items-center",
+          )}
+        >
+          {label}
+        </p>
+      )}
+      <div
+        className={cn("relative", compact && "w-full min-w-0", useToolbarLayout && "max-w-full min-w-0")}
+        ref={dropdownRef}
+      >
         {/* Main input display */}
         <button
           type="button"
@@ -291,8 +290,9 @@ const AdvancedDatePicker: React.FC<AdvancedDatePickerProps> = ({
           className={cn(
             "px-3 py-2 text-sm text-left border border-border rounded-md bg-card cursor-pointer hover:border-ring focus:border-info focus:ring-1 focus:ring-ring",
             compact ? "w-full min-w-0" : "w-[300px]",
+            useToolbarLayout && "h-9 max-w-full py-0",
           )}
-          onClick={() => setIsOpen(!isOpen)}
+          onClick={() => setState(isOpen ? "closed" : "open")}
         >
           <span className="flex items-center justify-between">
             <span className={cn("flex items-center gap-2", compact && "min-w-0")}>
@@ -311,6 +311,7 @@ const AdvancedDatePicker: React.FC<AdvancedDatePickerProps> = ({
             </svg>
           </span>
         </button>
+        {timeZoneLabel && <p className="mt-1 text-xs text-muted-foreground">{timeZoneLabel}</p>}
 
         {/* Dropdown panel */}
         {isOpen && (
@@ -385,7 +386,7 @@ const AdvancedDatePicker: React.FC<AdvancedDatePickerProps> = ({
                       type="date"
                       value={startDate}
                       onChange={(e) => {
-                        setPickedPreset(null);
+                        beginEdit(null);
                         setStartDate(e.target.value);
                       }}
                       className={cn(
@@ -408,7 +409,7 @@ const AdvancedDatePicker: React.FC<AdvancedDatePickerProps> = ({
                       type="date"
                       value={endDate}
                       onChange={(e) => {
-                        setPickedPreset(null);
+                        beginEdit(null);
                         setEndDate(e.target.value);
                       }}
                       className={cn(
@@ -460,7 +461,7 @@ const AdvancedDatePicker: React.FC<AdvancedDatePickerProps> = ({
 
                 <div className={compact ? "flex justify-end px-3 pb-3" : "absolute bottom-4 right-4"}>
                   <div className="flex gap-2">
-                    <Button variant="secondary" onClick={handleCancel}>
+                    <Button variant="secondary" onClick={() => setState("closed")}>
                       {t("shared.advancedDatePicker.cancel")}
                     </Button>
                     <Button onClick={handleApply} disabled={!tempValue.from || !tempValue.to || !validation.isValid}>

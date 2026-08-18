@@ -6,6 +6,7 @@ import { Trans, useTranslation } from "react-i18next";
 import type { AutoRouterDeployment } from "@/app/(dashboard)/hooks/models/useModels";
 import { useAutoRouters } from "@/app/(dashboard)/hooks/models/useModels";
 import AdvancedDatePicker from "@/components/shared/advanced_date_picker";
+import { presetRange, utcDay, utcRelativeTimeOptions } from "@/components/shared/date_range_presets";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -38,7 +39,7 @@ import AutoRouterSummaryTable from "./AutoRouterSummaryTable";
 import ShadowEvalSection from "./ShadowEvalSection";
 import TierTurnsChart from "./TierTurnsChart";
 import { useAutoRouterBenchmarks } from "./useAutoRouterBenchmarks";
-import { DailyActivityRange } from "./useDailyActivityRange";
+import type { ActivityDateRange } from "./useDailyActivityRange";
 import { useVisitedUrlTabs } from "./useVisitedUrlTabs";
 
 const ROUTER_TABS = ["usage", "shadow-evals"] as const;
@@ -400,7 +401,7 @@ const BenchmarksBody: React.FC<BenchmarksBodyProps> = ({ isPending, error, data,
 
 interface AutoRouterBenchmarksTabProps {
   accessToken: string | null;
-  activity: Pick<DailyActivityRange, "dateValue" | "onDateChange">;
+  activity: ActivityDateRange;
   apiKey?: string;
   userId?: string;
 }
@@ -412,7 +413,8 @@ export const AutoRouterUsageView: React.FC<AutoRouterBenchmarksTabProps> = ({
   userId,
 }) => {
   const { t, i18n } = useTranslation();
-  const { dateValue, onDateChange } = activity;
+  const { onDateChange } = activity;
+  const dateValue = activity.isDefaultRange ? presetRange("last_30_days", utcDay(new Date())) : activity.dateValue;
   const { data, isPending, error } = useAutoRouterBenchmarks(accessToken, dateValue, apiKey, userId);
   const [selectedKey, setSelectedKey] = useState<string>(ALL_ROUTERS);
   const { data: autoRouters } = useAutoRouters();
@@ -433,7 +435,12 @@ export const AutoRouterUsageView: React.FC<AutoRouterBenchmarksTabProps> = ({
           )}
         </div>
         <div className="flex w-full flex-col gap-3 sm:w-auto sm:flex-row sm:items-center">
-          <AdvancedDatePicker value={dateValue} onValueChange={onDateChange} />
+          <AdvancedDatePicker
+            value={dateValue}
+            onValueChange={onDateChange}
+            presets={utcRelativeTimeOptions}
+            showTimeRange={false}
+          />
           <div className="w-full sm:w-64">
             <Select value={selectedKey} onValueChange={(value: string | null) => setSelectedKey(value ?? ALL_ROUTERS)}>
               <SelectTrigger className="w-full">

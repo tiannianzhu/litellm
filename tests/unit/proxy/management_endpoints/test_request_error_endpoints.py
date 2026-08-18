@@ -10,8 +10,10 @@ for _key, _value in _THROWAWAY_ENV.items():
     os.environ.setdefault(_key, _value)
 
 import pytest
+import time_machine
 from fastapi import HTTPException
 
+import litellm
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.management_endpoints.request_error_endpoints import (
     _DateRow,
@@ -119,6 +121,27 @@ async def test_missing_database_is_a_500() -> None:
         with pytest.raises(HTTPException) as refused:
             await get_request_error_activity(user_api_key_dict=_auth(LitellmUserRoles.PROXY_ADMIN))
     assert refused.value.status_code == 500
+
+
+@pytest.mark.parametrize(
+    ("business_timezone", "expected_range"),
+    ((None, ("2026-10-04", "2026-11-03")), ("Asia/Shanghai", ("2026-10-05", "2026-11-04"))),
+)
+@pytest.mark.asyncio
+@time_machine.travel("2026-11-03T16:00:01Z", tick=False)
+async def test_default_window_uses_the_business_day(
+    monkeypatch: pytest.MonkeyPatch, business_timezone: str | None, expected_range: tuple[str, str]
+) -> None:
+    monkeypatch.setattr(litellm, "timezone", business_timezone, raising=False)
+    prisma_client: Final = MagicMock()
+    prisma_client.db.query_raw = AsyncMock(return_value=[])
+    with patch("litellm.proxy.proxy_server.prisma_client", prisma_client):
+        await get_request_error_activity(
+            user_api_key_dict=_auth(LitellmUserRoles.PROXY_ADMIN), start_date=None, end_date=None
+        )
+    prisma_client.db.query_raw.assert_awaited()
+    for awaited in prisma_client.db.query_raw.await_args_list:
+        assert awaited.args[1:] == expected_range
 
 
 @pytest.mark.asyncio

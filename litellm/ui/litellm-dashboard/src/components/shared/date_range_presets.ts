@@ -1,62 +1,98 @@
 import type { ParseKeys } from "i18next";
-import moment from "moment";
+import dayjs from "dayjs";
+import timezone from "dayjs/plugin/timezone";
+import utc from "dayjs/plugin/utc";
+import moment, { type Moment } from "moment";
+
+dayjs.extend(utc);
+dayjs.extend(timezone);
 
 export interface RelativeTimeOption {
   label: ParseKeys;
   shortLabel: string;
   settingValue: string;
-  getValue: () => { from: Date; to: Date };
+  getValue: (day?: string) => { from: Date; to: Date };
 }
 
-const monthToDate: RelativeTimeOption = {
+export const BEIJING_TIME_ZONE = "Asia/Shanghai";
+
+const beijingFormatOptions: Intl.DateTimeFormatOptions = {
+  timeZone: BEIJING_TIME_ZONE,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+};
+const beijingFormatter = new Intl.DateTimeFormat("en-US", beijingFormatOptions);
+
+export const beijingDay = (date: Date): string => {
+  const parts = Object.fromEntries(beijingFormatter.formatToParts(date).map(({ type, value }) => [type, value]));
+  return `${parts.year}-${parts.month}-${parts.day}`;
+};
+
+export const utcDay = (date: Date): string => date.toISOString().slice(0, 10);
+
+export const nextUsageMidnight = (day: string, timeZone: typeof BEIJING_TIME_ZONE | "UTC"): number =>
+  dayjs.tz(dayjs.utc(day).add(1, "day").format("YYYY-MM-DD"), timeZone).valueOf();
+
+export const beijingDayBounds = (from: Date, to: Date): { from: Date; to: Date } => ({
+  from: dayjs.tz(dayjs(from).format("YYYY-MM-DD"), BEIJING_TIME_ZONE).toDate(),
+  to: new Date(nextUsageMidnight(dayjs(to).format("YYYY-MM-DD"), BEIJING_TIME_ZONE) - 1),
+});
+
+const presetStarts = {
+  today: (today: Moment) => today.clone(),
+  last_7_days: (today: Moment) => today.clone().subtract(6, "days"),
+  last_30_days: (today: Moment) => today.clone().subtract(29, "days"),
+  month_to_date: (today: Moment) => today.clone().startOf("month"),
+  year_to_date: (today: Moment) => today.clone().startOf("year"),
+};
+
+export type RelativeTimePreset = keyof typeof presetStarts;
+
+export const presetRange = (preset: RelativeTimePreset, day = beijingDay(new Date())): { from: Date; to: Date } => {
+  const today = moment(day, "YYYY-MM-DD", true);
+  return { from: presetStarts[preset](today).startOf("day").toDate(), to: today.endOf("day").toDate() };
+};
+
+const monthToDate = {
   label: "shared.dateRangePresets.monthToDate",
   shortLabel: "MTD",
   settingValue: "month_to_date",
-  getValue: () => ({
-    from: moment().startOf("month").toDate(),
-    to: moment().endOf("day").toDate(),
-  }),
-};
+  getValue: (day?: string) => presetRange("month_to_date", day),
+} as const satisfies RelativeTimeOption;
 
-export const relativeTimeOptions: readonly RelativeTimeOption[] = [
+export const relativeTimeOptions = [
   {
     label: "shared.dateRangePresets.today",
     shortLabel: "today",
     settingValue: "today",
-    getValue: () => ({
-      from: moment().startOf("day").toDate(),
-      to: moment().endOf("day").toDate(),
-    }),
+    getValue: (day?: string) => presetRange("today", day),
   },
   {
     label: "shared.dateRangePresets.last7Days",
     shortLabel: "7d",
     settingValue: "last_7_days",
-    getValue: () => ({
-      from: moment().subtract(6, "days").startOf("day").toDate(),
-      to: moment().endOf("day").toDate(),
-    }),
+    getValue: (day?: string) => presetRange("last_7_days", day),
   },
   {
     label: "shared.dateRangePresets.last30Days",
     shortLabel: "30d",
     settingValue: "last_30_days",
-    getValue: () => ({
-      from: moment().subtract(29, "days").startOf("day").toDate(),
-      to: moment().endOf("day").toDate(),
-    }),
+    getValue: (day?: string) => presetRange("last_30_days", day),
   },
   monthToDate,
   {
     label: "shared.dateRangePresets.yearToDate",
     shortLabel: "YTD",
     settingValue: "year_to_date",
-    getValue: () => ({
-      from: moment().startOf("year").toDate(),
-      to: moment().endOf("day").toDate(),
-    }),
+    getValue: (day?: string) => presetRange("year_to_date", day),
   },
-];
+] as const satisfies readonly RelativeTimeOption[];
 
 export const getUsageTimeRangeOption = (setting: unknown): RelativeTimeOption =>
   relativeTimeOptions.find((option) => option.settingValue === setting) ?? monthToDate;
+
+export const utcRelativeTimeOptions: readonly RelativeTimeOption[] = relativeTimeOptions.map((option) => ({
+  ...option,
+  getValue: () => option.getValue(utcDay(new Date())),
+}));

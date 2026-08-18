@@ -1,18 +1,18 @@
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timedelta, timezone
 from typing import Final
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import time_machine
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
+import litellm
 from litellm.models.gateway_activity import GatewayRouteActivity, GatewayStatusCodeActivity
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.deps.repositories import get_gateway_activity_repository
 from litellm.proxy.management_endpoints.gateway_request_endpoints import (
-    _default_range,
     _fold_by_date,
     _fold_by_route,
     _fold_by_status_code,
@@ -20,23 +20,6 @@ from litellm.proxy.management_endpoints.gateway_request_endpoints import (
     router,
 )
 from litellm.repositories.gateway_activity_repository import GatewayActivityRepository
-
-# The handler stamps "today" from the wall clock, so any assertion that names a
-# date has to pin it. Recomputing the expected range in the assertion instead
-# would disagree with the request's own range whenever a run crosses UTC
-# midnight between the two evaluations.
-# A date in the past on purpose. Pinning "today" would let these assertions pass
-# on a day the fixture silently failed to patch, which is the same vacuous pass a
-# mutation check exists to catch.
-_FROZEN_NOW = datetime(2023, 3, 15, 12, 0, tzinfo=timezone.utc)
-_FROZEN_RANGE = ("2023-02-13", "2023-03-15")
-
-
-@pytest.fixture
-def frozen_clock():
-    with patch("litellm.proxy.management_endpoints.gateway_request_endpoints.datetime") as clock:
-        clock.now.return_value = _FROZEN_NOW
-        yield
 
 
 def _row(
@@ -69,16 +52,6 @@ def _prisma_returning(rows: Sequence[Mapping[str, str | int | None]] | None) -> 
 
     client.db.query_raw = AsyncMock(side_effect=query_raw)
     return client
-
-
-class TestDefaultRange:
-    def test_spans_the_documented_lookback(self):
-        start, end = _default_range()
-        span = datetime.strptime(end, "%Y-%m-%d") - datetime.strptime(start, "%Y-%m-%d")
-        assert span == timedelta(days=30)
-
-    def test_ends_today_in_utc(self, frozen_clock):
-        assert _default_range() == _FROZEN_RANGE
 
 
 class TestFoldByDate:
@@ -297,15 +270,32 @@ class TestGatewayDailyActivityRoute:
         assert response.status_code == 200
         assert prisma.db.query_raw.call_args_list[0].args[1:] == ("2026-01-01", "2026-01-31")
 
-    def test_omitted_dates_fall_back_to_the_default_window(self, frozen_clock):
-        prisma = _prisma_returning([])
-        app = FastAPI()
+    @pytest.mark.parametrize(
+        ("business_timezone", "params", "expected_range"),
+        (
+            (None, {}, ("2023-02-13", "2023-03-15")),
+            ("Asia/Shanghai", {}, ("2023-02-14", "2023-03-16")),
+            ("Asia/Shanghai", {"start_date": "2023-03-01"}, ("2023-03-01", "2023-03-16")),
+            ("Asia/Shanghai", {"end_date": "2023-03-01"}, ("2023-02-14", "2023-03-01")),
+        ),
+    )
+    @time_machine.travel("2023-03-15T17:00:00Z", tick=False)
+    def test_omitted_dates_fall_back_to_the_default_window(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        business_timezone: str | None,
+        params: dict[str, str],
+        expected_range: tuple[str, str],
+    ) -> None:
+        monkeypatch.setattr(litellm, "timezone", business_timezone, raising=False)
+        prisma: Final = _prisma_returning([])
+        app: Final = FastAPI()
         app.include_router(router)
         app.dependency_overrides[user_api_key_auth] = _admin
         app.dependency_overrides[get_gateway_activity_repository] = lambda: GatewayActivityRepository(prisma)
-        response = TestClient(app).get("/gateway/daily/activity")
+        response: Final = TestClient(app).get("/gateway/daily/activity", params=params)
         assert response.status_code == 200
-        assert prisma.db.query_raw.call_args_list[0].args[1:] == _FROZEN_RANGE
+        assert prisma.db.query_raw.call_args_list[0].args[1:] == expected_range
 
     def test_serialized_response_carries_the_documented_shape(self):
         prisma: Final = _prisma_returning(

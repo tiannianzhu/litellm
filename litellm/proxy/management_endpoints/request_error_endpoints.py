@@ -12,7 +12,6 @@ Deployment-wide, so admin-only.
 """
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timedelta, timezone
 from typing import Annotated, Final, Literal, TypeAlias
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -21,6 +20,7 @@ from pydantic import ConfigDict, TypeAdapter
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import CommonProxyErrors, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.timezone_utils import resolve_gateway_activity_dates
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.request_errors import (
     RequestErrorActivityResponse,
@@ -31,7 +31,6 @@ from litellm.types.proxy.request_errors import (
 
 router: Final = APIRouter()
 
-_DEFAULT_LOOKBACK_DAYS: Final = 30
 _ENTITY_LIMIT: Final = 25
 
 EntityKind: TypeAlias = Literal["key", "team", "user", "model"]
@@ -155,12 +154,6 @@ _ENTITY_ROWS: Final = TypeAdapter(tuple[_EntityRow, ...])
 _ENTITY_STATUS_ROWS: Final = TypeAdapter(tuple[_EntityStatusRow, ...])
 
 
-def _default_range() -> tuple[str, str]:
-    end: Final = datetime.now(timezone.utc)
-    start: Final = end - timedelta(days=_DEFAULT_LOOKBACK_DAYS)
-    return start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
-
-
 def _is_client_error(status_code: int | None) -> bool:
     return status_code is not None and 400 <= status_code <= 499
 
@@ -241,9 +234,7 @@ async def get_request_error_activity(
     if prisma_client is None:
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
 
-    default_start, default_end = _default_range()
-    selected_start: Final = start_date or default_start
-    selected_end: Final = end_date or default_end
+    selected_start, selected_end = resolve_gateway_activity_dates(start_date, end_date)
     db: Final = prisma_client.db
     date_rows: Final = _DATE_ROWS.validate_python(
         await db.query_raw(_DATE_SQL, selected_start, selected_end) or ()  # pyright: ignore[reportAny]  # untyped prisma client

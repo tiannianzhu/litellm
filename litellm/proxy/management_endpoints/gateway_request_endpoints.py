@@ -12,7 +12,6 @@ and the endpoint is restricted to proxy admin roles.
 """
 
 from collections.abc import Sequence
-from datetime import datetime, timedelta, timezone
 from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -21,6 +20,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.models.gateway_activity import GatewayRouteActivity, GatewayStatusCodeActivity
 from litellm.proxy._types import CommonProxyErrors, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.timezone_utils import resolve_gateway_activity_dates
 from litellm.proxy.deps.repositories import GatewayActivityRepositoryDep
 from litellm.types.proxy.gateway_requests import (
     GatewayRequestActivityResponse,
@@ -30,14 +30,6 @@ from litellm.types.proxy.gateway_requests import (
 )
 
 router: Final = APIRouter()
-
-_DEFAULT_LOOKBACK_DAYS: Final = 30
-
-
-def _default_range() -> tuple[str, str]:
-    end: Final = datetime.now(timezone.utc)
-    start: Final = end - timedelta(days=_DEFAULT_LOOKBACK_DAYS)
-    return start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
 
 
 def _fold_by_date(rows: Sequence[GatewayRouteActivity]) -> tuple[GatewayRequestDailyEntry, ...]:
@@ -106,9 +98,7 @@ async def get_gateway_daily_activity(
     if activity is None:
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
 
-    default_start, default_end = _default_range()
-    selected_start: Final = start_date or default_start
-    selected_end: Final = end_date or default_end
+    selected_start, selected_end = resolve_gateway_activity_dates(start_date, end_date)
     activity_rows: Final = await activity.get_activity(selected_start, selected_end)
     rows: Final = tuple(row for row in activity_rows if isinstance(row, GatewayRouteActivity))
     status_code_rows: Final = tuple(row for row in activity_rows if isinstance(row, GatewayStatusCodeActivity))
