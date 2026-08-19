@@ -8,6 +8,8 @@ from collections.abc import AsyncIterator, Coroutine, Iterable, Iterator, Mappin
 from dataclasses import replace
 from typing import Final, Literal, cast, overload
 
+from pydantic import TypeAdapter
+
 import litellm
 from litellm.constants import STREAM_USAGE_METRICS_FIELD, VLLM_STREAM_PROMPT_FIELDS
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
@@ -41,6 +43,7 @@ from ...openai.chat.gpt_transformation import (
     OpenAIGPTConfig,
 )
 
+_JSON_OBJECT_ADAPTER: Final = TypeAdapter(dict[str, object])
 _THINKING_KEYS: Final = frozenset({"thinking_blocks"})
 _THINKING_AND_REASONING_KEYS: Final = frozenset({"thinking_blocks", "reasoning_content"})
 
@@ -184,7 +187,7 @@ class HostedVLLMChatConfig(OpenAIGPTConfig):
         optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         params: Final = dict[str, object](non_default_params)
         mapped_params: Final = {
             key: value
@@ -208,8 +211,8 @@ class HostedVLLMChatConfig(OpenAIGPTConfig):
         )
         if thinking_effort is not None:
             mapped_params["reasoning_effort"] = thinking_effort
-
-        return super().map_openai_params(mapped_params, optional_params, model, drop_params)
+        mapped_result: Final[object] = super().map_openai_params(mapped_params, optional_params, model, drop_params)
+        return _JSON_OBJECT_ADAPTER.validate_python(mapped_result)
 
     def _get_openai_compatible_provider_info(
         self, api_base: str | None, api_key: str | None

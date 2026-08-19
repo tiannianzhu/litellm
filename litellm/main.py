@@ -159,6 +159,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 )
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
 from litellm.litellm_core_utils.reasoning_effort_capability import (
+    ChatReasoning,
     RequestedReasoningEffort,
     model_group_from_metadata,
     reasoning_effort_needs_allowing,
@@ -196,6 +197,7 @@ from litellm.llms.bedrock.common_utils import (
     without_bedrock_route_prefix,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, http2_enabled
+from litellm.llms.hosted_vllm.reasoning import resolve_hosted_vllm_reasoning_effort
 from litellm.llms.openai.chat.gpt_reasoning_transformation import (
     DeferredReasoningDropWarnings,
     OpenAIGPT5Config,
@@ -1807,6 +1809,63 @@ def _replayed_as_stream(
     if isinstance(dispatched, (ModelResponse, TextCompletionResponse, CustomStreamWrapper)):
         return _replayed_answer(dispatched, replay)
     return _replayed_when_done(dispatched, replay)
+
+
+def _completion_reasoning(  # pyright: ignore[reportUnusedFunction]  # completion() exceeds the complexity cap
+    effort: RequestedReasoningEffort,
+    thinking: AnthropicThinkingParam | None,
+    output_config: Mapping[str, object] | None,
+    *,
+    model: str,
+    base_model: str | None,
+    custom_llm_provider: str,
+    kwargs: Mapping[str, object],
+    model_group: str | None,
+    drop_params: bool,
+) -> tuple[ChatReasoning, bool]:
+    hosted: Final = resolve_hosted_vllm_reasoning_effort(
+        effort if effort is not None else output_config,
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        deployment_model_info=kwargs.get("model_info"),
+        model_group=model_group,
+        drop_params=drop_params,
+        thinking=thinking,
+        extra_body=kwargs.get("extra_body"),
+    )
+    if hosted is not None:
+        return ChatReasoning(effort=hosted, thinking=None, output_config=output_config), True
+    return (
+        resolve_chat_reasoning(
+            effort,
+            thinking,
+            output_config,
+            model=model,
+            base_model=base_model,
+            custom_llm_provider=custom_llm_provider,
+            deployment_model_info=kwargs.get("model_info"),
+            model_group=model_group,
+            drop_params=drop_params,
+        ),
+        False,
+    )
+
+
+def _completion_provider_reasoning(  # pyright: ignore[reportUnusedFunction]  # completion() exceeds the complexity cap
+    effort: RequestedReasoningEffort,
+    params: Mapping[str, object],
+    provider_config: BaseConfig | None,
+    *,
+    hosted_chat_policy: bool,
+) -> object:
+    if hosted_chat_policy and isinstance(effort, Mapping):
+        level: Final = effort.get("effort")
+        return level if isinstance(level, str) else None
+    return reasoning_effort_with_summary_alias(
+        effort,
+        params,
+        accepts_summary=provider_config is not None and provider_config.accepts_reasoning_summary_in_reasoning_effort,
+    )
 
 
 class _ProxyAuthHeadersProvider(Protocol):
@@ -5297,14 +5356,14 @@ def completion(
             drop_params=drop_unsupported_reasoning,
         )
         requested_output_config: Final = as_str_mapping(chat_params.get("output_config"))
-        chat_reasoning: Final = resolve_chat_reasoning(
+        chat_reasoning, hosted_policy = _completion_reasoning(
             reasoning_effort,
             thinking,
             requested_output_config,
             model=model,
             base_model=deployment_base_model,
             custom_llm_provider=custom_llm_provider,
-            deployment_model_info=routing_kwargs.get("model_info"),
+            kwargs=routing_kwargs,
             model_group=reasoning_model_group,
             drop_params=drop_unsupported_reasoning,
         )
@@ -5506,11 +5565,12 @@ def completion(
             )
             else requested_param_args
         )
-        provider_reasoning_effort: Final = reasoning_effort_with_summary_alias(
+        hosted_chat_policy: Final = hosted_policy and not bridges_to_responses_api
+        provider_reasoning_effort: Final = _completion_provider_reasoning(
             resolved_reasoning_effort,
             provider_params,
-            accepts_summary=provider_config is not None
-            and provider_config.accepts_reasoning_summary_in_reasoning_effort,
+            provider_config,
+            hosted_chat_policy=hosted_chat_policy,
         )
 
         mapping_args: Final = MappingProxyType({**optional_param_args, "reasoning_effort": provider_reasoning_effort})
@@ -5522,13 +5582,16 @@ def completion(
             *,
             profile_model: str | None = None,
         ) -> dict[str, object]:
-            return get_optional_params(
+            mapped: Final = get_optional_params(
                 **(mapping_args if profile_model is None else {**mapping_args, "base_model": profile_model}),  # pyright: ignore[reportArgumentType]  # request params are spread from an untyped mapping
                 model_info=deployment_info,
                 _litellm_reasoning_drop_logger=reasoning_drop_logger,
                 api_base=api_base,
                 **mapping_special_params,
             )
+            if hosted_chat_policy and "reasoning_effort" not in mapped:
+                return {**mapped, "reasoning_effort": provider_reasoning_effort}
+            return mapped
 
         validated_model_info: Final = (
             _MODEL_INFO_ADAPTER.validate_python(model_info) if isinstance(model_info, Mapping) else None
