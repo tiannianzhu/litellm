@@ -2,6 +2,7 @@ from collections.abc import Sequence
 from typing import Final
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.common_utils import normalize_cache_control_in_anthropic_payload
 from litellm.llms.anthropic.messages.native.transformation import (
@@ -31,10 +32,17 @@ class OpenAILikeAnthropicMessagesConfig(AnthropicMessagesConfig):
     inherited from the native Anthropic config.
     """
 
-    def __init__(self, cache_control_ttl: bool = False, *, thinking_capabilities: frozenset[str] = frozenset()) -> None:
+    def __init__(
+        self,
+        cache_control_ttl: bool = False,
+        hosted_vllm: bool = False,
+        *,
+        thinking_capabilities: frozenset[str] = frozenset(),
+    ) -> None:
         super().__init__()
         self._cache_control_ttl: Final = cache_control_ttl
         self._thinking_capabilities: Final = thinking_capabilities
+        self._hosted_vllm: Final = hosted_vllm
 
     @property
     def _deployment_thinking_capabilities(self) -> frozenset[str]:
@@ -100,16 +108,46 @@ class OpenAILikeAnthropicMessagesConfig(AnthropicMessagesConfig):
         is not supported``), so unless the provider declares ttl support the
         hints are reduced to their portable ``{"type": ...}`` core.
         """
+        optional_fields: Final = as_str_mapping(anthropic_messages_optional_request_params) or {}
+        extra: Final = (
+            as_str_mapping((litellm_params.model_extra or {}).get("extra_body")) or {} if self._hosted_vllm else {}
+        )
+        thinking: Final = as_str_mapping(optional_fields.get("thinking", extra.get("thinking"))) or {}
+        translate_disabled: Final = (
+            thinking.get("type") == "disabled" and "thinking_always_on" in self._thinking_capabilities
+        )
+        preserved_fields: Final = ("output_config",) if translate_disabled else ("thinking", "output_config")
+        preserved: Final = (
+            {key: optional_fields[key] for key in preserved_fields if key in optional_fields}
+            if self._hosted_vllm
+            else {}
+        )
+        fields: Final = (
+            {
+                **optional_fields,
+                **({"context_management": extra["context_management"]} if "context_management" in extra else {}),
+                "thinking": dict(thinking),
+            }
+            if translate_disabled
+            else anthropic_messages_optional_request_params
+        )
+        params: Final = {key: value for key, value in fields.items() if key not in preserved} if preserved else fields
         request: Final = super().transform_anthropic_messages_request(
             model=model,
             messages=messages,
-            anthropic_messages_optional_request_params=anthropic_messages_optional_request_params,
+            anthropic_messages_optional_request_params=params,
             litellm_params=litellm_params,
             headers=headers,
         )
+        forwarded_extra: Final = (
+            {key: value for key, value in extra.items() if key not in ("thinking", "context_management")}
+            if translate_disabled
+            else extra
+        )
+        payload: Final = {**request, **forwarded_extra, **preserved} if forwarded_extra or preserved else request
         if self.supports_cache_control_ttl():
-            return request
-        return normalize_cache_control_in_anthropic_payload(request)
+            return payload
+        return normalize_cache_control_in_anthropic_payload(payload)
 
     def get_complete_url(
         self,
