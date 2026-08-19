@@ -23,11 +23,40 @@ import pytest
 
 import litellm
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.hosted_vllm.chat.transformation import HostedVLLMChatConfig
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
     routes_to_snowflake,
 )
 from litellm.types.utils import Message
+
+
+def test_hosted_bridge_replays_all_reasoning_parts_in_order() -> None:
+    items: Final = [
+        {
+            "type": "reasoning",
+            "content": [
+                {"type": "reasoning_text", "text": "  First\n"},
+                {"type": "reasoning_text", "text": "second  "},
+            ],
+        },
+        {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "\nThird\n"}]},
+        {"type": "function_call", "name": "lookup", "call_id": "call_fixture", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_fixture", "output": "result"},
+        {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "  Final thought  "}]},
+        {"role": "assistant", "content": "Answer"},
+        {"role": "user", "content": "Continue"},
+    ]
+    messages: Final = _transform_input(items)
+    request: Final = HostedVLLMChatConfig().transform_request(
+        model="fixture", messages=messages, optional_params={}, litellm_params={}, headers={}
+    )
+    assert request["messages"][0]["reasoning_content"] == "  First\nsecond  \n\nThird\n"
+    assert request["messages"][0]["tool_calls"][0]["id"] == "call_fixture"
+    assert request["messages"][1]["tool_call_id"] == "call_fixture"
+    assert request["messages"][2]["reasoning_content"] == "  Final thought  "
+    assert request["messages"][2]["content"] == "Answer"
+    assert request["messages"][3] == {"role": "user", "content": "Continue"}
 
 
 def _transform_item(item):

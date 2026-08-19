@@ -70,7 +70,7 @@ CLAUDE_HAIKU_4_5_TEST_CASE: Final = TranslationTestCase(
                 "phase": None,
             }
         ],
-        "parallel_tool_calls": False,
+        "parallel_tool_calls": True,
         "temperature": None,
         "tool_choice": "auto",
         "tools": [],
@@ -168,7 +168,7 @@ CLAUDE_SONNET_4_6_TEST_CASE: Final = TranslationTestCase(
                 "phase": None,
             }
         ],
-        "parallel_tool_calls": False,
+        "parallel_tool_calls": True,
         "temperature": None,
         "tool_choice": "auto",
         "tools": [],
@@ -266,7 +266,7 @@ CLAUDE_SONNET_5_TEST_CASE: Final = TranslationTestCase(
                 "phase": None,
             }
         ],
-        "parallel_tool_calls": False,
+        "parallel_tool_calls": True,
         "temperature": None,
         "tool_choice": "auto",
         "tools": [],
@@ -364,7 +364,7 @@ CLAUDE_OPUS_4_8_TEST_CASE: Final = TranslationTestCase(
                 "phase": None,
             }
         ],
-        "parallel_tool_calls": False,
+        "parallel_tool_calls": True,
         "temperature": None,
         "tool_choice": "auto",
         "tools": [],
@@ -462,7 +462,7 @@ CLAUDE_SONNET_5_5_TEST_CASE: Final = TranslationTestCase(
                 "phase": None,
             }
         ],
-        "parallel_tool_calls": False,
+        "parallel_tool_calls": True,
         "temperature": None,
         "tool_choice": "auto",
         "tools": [],
@@ -559,7 +559,7 @@ CLAUDE_OPUS_5_5_TEST_CASE: Final = TranslationTestCase(
                 "phase": None,
             }
         ],
-        "parallel_tool_calls": False,
+        "parallel_tool_calls": True,
         "temperature": None,
         "tool_choice": "auto",
         "tools": [],
@@ -667,16 +667,18 @@ CLAUDE_HAIKU_5_5_TEST_CASE: Final = TranslationTestCase(
     },
     expected_litellm_response={
         **RESPONSES_RESPONSE,
+        "parallel_tool_calls": True,
         "model": "azure_ai/claude-haiku-5-5",
         "output": [
             {
                 "type": "reasoning",
                 "id": ANY,
+                "summary": [],
                 "status": "completed",
                 "role": "assistant",
                 "content": [
                     {
-                        "type": "output_text",
+                        "type": "reasoning_text",
                         "text": "I need to look at shop/validation.py to understand its contents, so I'll read "
                         "through the first chunk of the file.\n\n",
                         "annotations": [],
@@ -814,6 +816,7 @@ CLAUDE_FABLE_5_1_TEST_CASE: Final = TranslationTestCase(
     },
     expected_litellm_response={
         **RESPONSES_RESPONSE,
+        "parallel_tool_calls": True,
         "model": "azure_ai/claude-fable-5-1",
         "output": [
             {
