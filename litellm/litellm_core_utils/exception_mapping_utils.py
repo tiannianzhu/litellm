@@ -63,6 +63,21 @@ from ..exceptions import (
     with_provider_reply,
 )
 
+_ERROR_DICT_ADAPTER: Final = TypeAdapter(dict[str, object])
+
+
+def _validated_error_dict(value: object) -> dict[str, object] | None:
+    try:
+        return _ERROR_DICT_ADAPTER.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _decode_json_value(decoder: json.JSONDecoder, raw_message: str, start: int) -> object:
+    return decoder.raw_decode(  # pyright: ignore[reportAny]  # JSONDecoder returns Any
+        raw_message, start
+    )[0]
+
 
 class ExceptionCheckers:
     """
@@ -217,6 +232,46 @@ def get_error_message(error_obj: object) -> str | None:
         return None
 
 
+def extract_error_message_from_dict(error: Mapping[str, object]) -> str | None:
+    for key in ("detail", "error"):
+        nested = error.get(key)
+        validated_nested = _validated_error_dict(nested)
+        if validated_nested is not None:
+            nested_message = validated_nested.get("message")
+            if isinstance(nested_message, str):
+                return nested_message
+    for key in ("Message", "message"):
+        message = error.get(key)
+        if isinstance(message, str):
+            return message
+    return None
+
+
+def _extract_error(raw_message: str) -> tuple[dict[str, object], str] | tuple[None, None]:
+    decoder: Final = json.JSONDecoder()
+    for start in (index for index, character in enumerate(raw_message) if character == "{"):
+        try:
+            candidate: object = _decode_json_value(decoder, raw_message, start)
+        except json.JSONDecodeError:
+            continue
+        except RecursionError:
+            return None, None
+        error = _validated_error_dict(candidate)
+        if error is not None and (message := extract_error_message_from_dict(error)) is not None:
+            return error, message
+    return None, None
+
+
+def extract_error_dict(
+    raw_message: str,
+) -> dict[str, object] | None:  # mutable-ok: callers may enrich the parsed error payload
+    return _extract_error(raw_message)[0]
+
+
+def extract_error_message_from_string(raw_message: str) -> str | None:
+    return _extract_error(raw_message)[1]
+
+
 ####### EXCEPTION MAPPING ################
 _DECODED_ERROR_BODY: Final = TypeAdapter(object)
 
@@ -307,18 +362,15 @@ class _ProviderHTTPException(Protocol):
     llm_provider: str
 
 
-_ERROR_BODY_ADAPTER: Final = TypeAdapter(dict[str, object])
-
-
 def _openai_cyber_policy_body(original_exception: object) -> Mapping[str, object] | None:
     raw_body: Final[object] = getattr(original_exception, "body", None)
     try:
         body: Final = (
-            _ERROR_BODY_ADAPTER.validate_python(raw_body)
+            _ERROR_DICT_ADAPTER.validate_python(raw_body)
             if raw_body is not None
-            else _ERROR_BODY_ADAPTER.validate_json(getattr(original_exception, "message", ""))
+            else _ERROR_DICT_ADAPTER.validate_json(getattr(original_exception, "message", ""))
         )
-        error: Final = _ERROR_BODY_ADAPTER.validate_python(body.get("error", body))
+        error: Final = _ERROR_DICT_ADAPTER.validate_python(body.get("error", body))
     except ValidationError:
         return None
     return error if error.get("code") == "cyber_policy" else None
@@ -426,6 +478,16 @@ def _carry_provider_error(source: object, mapped: Exception, custom_llm_provider
     _carry_provider_body(source=source, mapped=mapped)
     _redact_carried_param(mapped)
     _keep_logged_error_code(source=source, mapped=mapped, custom_llm_provider=custom_llm_provider)
+
+
+def _exception_response(exception: object, status_code: int) -> httpx.Response:
+    response: Final = getattr(exception, "response", None)
+    if isinstance(response, httpx.Response):
+        return response
+    return httpx.Response(
+        status_code=status_code,
+        request=httpx.Request("GET", "https://litellm.ai"),
+    )
 
 
 def _map_openai_exception(
@@ -958,7 +1020,7 @@ def _map_replicate_exception(
                 message=f"ReplicateException - {original_exception.message}",
                 model=model,
                 llm_provider="replicate",
-                response=getattr(original_exception, "response", None),
+                response=_exception_response(original_exception, 422),
             )
         elif original_exception.status_code == 408:
             raise Timeout(
@@ -1298,7 +1360,7 @@ def _map_bedrock_exception(
             message=f"BedrockException PermissionDeniedError - {error_str}",
             model=model,
             llm_provider="bedrock",
-            response=getattr(original_exception, "response", None),
+            response=_exception_response(original_exception, 403),
         )
     elif "throttlingException" in error_str or "ThrottlingException" in error_str:
         raise RateLimitError(

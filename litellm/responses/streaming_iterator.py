@@ -21,7 +21,7 @@ from typing import (
     NoReturn,
     Protocol,
     TypeAlias,
-    cast,
+    cast,  # noqa: TID251  # upstream response unions require validated casts for custom-tool events
     overload,
     runtime_checkable,
 )
@@ -95,6 +95,8 @@ from litellm.types.llms.openai import (
     ErrorEventError,
     OutputTokensDetails,
     ResponseAPIUsage,
+    ResponseCompletedEvent,
+    ResponseFailedEvent,
     ResponseIncompleteEvent,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
@@ -444,6 +446,27 @@ def _mid_stream_fallback_eligible(mapped_exception: Exception) -> bool:
 
 PRE_OUTPUT_LIFECYCLE_EVENT_TYPES: Final = frozenset({"response.created", "response.in_progress", "response.queued"})
 SEQUENCE_NUMBER_STAMPED_ON_EMISSION: Final = -1
+
+
+def _context_window_exception(
+    *,
+    error_message: str,
+    llm_provider: str,
+    model: str,
+    headers: httpx.Headers | None = None,
+) -> litellm.ContextWindowExceededError:
+    exception: Final = litellm.ContextWindowExceededError(
+        message=error_message,
+        llm_provider=llm_provider,
+        model=model,
+        response=(
+            httpx.Response(400, headers=headers, request=httpx.Request("POST", f"https://{llm_provider}.com/v1/"))
+            if headers is not None
+            else None
+        ),
+    )
+    exception.code = "context_length_exceeded"
+    return exception
 
 
 class BaseResponsesAPIStreamingIterator:
@@ -854,6 +877,14 @@ class BaseResponsesAPIStreamingIterator:
         self._earlier_rounds_spend = earlier
 
     def _map_error_event_exception(self, error_obj: object) -> Exception:
+        error_message, _, error_code = _error_event_fields(error_obj)
+        if error_code == "context_length_exceeded":
+            return _context_window_exception(
+                error_message=error_message,
+                llm_provider=self.custom_llm_provider or "",
+                model=self.model or "",
+                headers=provider_request_id_headers(self._raw_response_headers),
+            )
         return map_stream_error_to_exception(
             error_obj,
             self.model or "",
@@ -1446,18 +1477,19 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         self._unclaimed_close = None
         if unclaimed_close is not None:
             unclaimed_close.cancel()
-        if not drain or not self._can_be_read_on():
+        if drain and self._can_be_read_on():
+            self._reading_on_after_consumer_left = True
+            with anyio.move_on_after(RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS):
+                try:
+                    while self.completed_response is None:
+                        await self.__anext__()
+                except (StopAsyncIteration, Exception) as e:  # noqa: BLE001  # the cleanup bills what was relayed, as for any cut stream
+                    verbose_logger.debug("Responses API stream ended while draining after a client disconnect: %r", e)
+        try:
             await self._close_upstream()
-            return drain and self._success_handed_to_logging
-        self._reading_on_after_consumer_left = True
-        with anyio.move_on_after(RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS):
-            try:
-                while self.completed_response is None:
-                    await self.__anext__()
-            except (StopAsyncIteration, Exception) as e:  # noqa: BLE001  # the cleanup bills what was relayed, as for any cut stream
-                verbose_logger.debug("Responses API stream ended while draining after a client disconnect: %r", e)
-        await self._close_upstream()
-        return self._success_handed_to_logging
+        except Exception as e:  # noqa: BLE001  # closing the transport must not interrupt disconnect accounting
+            verbose_logger.debug("Responses API stream close failed during settlement: %r", e)
+        return drain and self._success_handed_to_logging
 
     def _can_be_read_on(self) -> bool:
         if not self._outlives_its_consumer or self._replays_stored_stream or self._reached_its_end():
@@ -1774,7 +1806,7 @@ class CachedResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         self.sync_stream_cleanup: Final = SyncStreamCleanup()
         self._completed_response_cache_hit = True
         self._persist_completed_response_before_logging = False
-        self._events: list[ResponsesAPIStreamingResponse] = []
+        self._events: Sequence[ResponsesAPIStreamingResponse] = []
         self._idx = 0
         self._set_events_from_response(transformed=response, logging_obj=logging_obj)
 
@@ -1853,8 +1885,8 @@ def _dump_response_object(obj: object) -> Mapping[str, object]:
 
 def _build_response_status_event(
     event_type: Literal[
-        "response.created",
-        "response.in_progress",
+        ResponsesAPIStreamEvents.RESPONSE_CREATED,
+        ResponsesAPIStreamEvents.RESPONSE_IN_PROGRESS,
     ],
     transformed: ResponsesAPIResponse,
 ) -> ResponsesAPIStreamingResponse:
@@ -2277,7 +2309,7 @@ def opening_item_payload(payload: Mapping[str, object]) -> Mapping[str, object]:
         case "function_call":
             return {**payload, "arguments": "", "status": "in_progress"}
         case "custom_tool_call":
-            return {**payload, "input": ""}
+            return {**payload, "input": "", "status": "in_progress"}
         case "reasoning":
             return {**payload, "summary": []}
         case _:
@@ -2299,7 +2331,7 @@ def build_synthetic_response_events(
     transformed: ResponsesAPIResponse,
     logging_obj: LiteLLMLoggingObj | None,
     chunk_size: int,
-) -> list[ResponsesAPIStreamingResponse]:
+) -> tuple[ResponsesAPIStreamingResponse, ...]:
     openai_types: Final = get_openai_response_types()
     stamp_responses_usage_cost(transformed, logging_obj)
 
@@ -2446,18 +2478,20 @@ def build_synthetic_response_events(
             )
         )
 
-    events.append(
-        openai_types.ResponseIncompleteEvent(
-            type=openai_types.ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
-            response=transformed,
-        )
-        if transformed.status == "incomplete"
-        else openai_types.ResponseCompletedEvent(
-            type=openai_types.ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
-            response=transformed,
-        )
+    events.append(response_terminal_event(transformed))
+    return tuple(
+        event.model_copy(update=MappingProxyType({"sequence_number": index})) for index, event in enumerate(events)
     )
-    return [event.model_copy(update={"sequence_number": number}) for number, event in enumerate(events)]
+
+
+def response_terminal_event(
+    response: ResponsesAPIResponse,
+) -> ResponseCompletedEvent | ResponseIncompleteEvent | ResponseFailedEvent:
+    if response.status == "incomplete":
+        return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=response)
+    if response.status in ("failed", "cancelled"):
+        return ResponseFailedEvent(type=ResponsesAPIStreamEvents.RESPONSE_FAILED, response=response)
+    return ResponseCompletedEvent(type=ResponsesAPIStreamEvents.RESPONSE_COMPLETED, response=response)
 
 
 # ---------------------------------------------------------------------------
