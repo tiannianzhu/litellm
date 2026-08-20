@@ -26,7 +26,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
-from fastapi import HTTPException, Response
+from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from openai import APIError as OpenAIAPIError
 from pydantic import BaseModel, model_serializer
@@ -2575,6 +2575,7 @@ async def test_responses_stream_refused_after_completed_sends_the_refusal_as_an_
             {"type": "response.completed", "sequence_number": 4, "response": {"id": "resp_raw", "model": "gpt-6"}},
             True,
         ),
+        ("response.completed", {"type": "response.completed", "response": {"status": "completed"}}, True),
         ("error", {"error": {"message": "denied", "code": "529"}}, True),
         ("response.completed", {"sequence_number": 4, "note": "typeless"}, False),
         ("error", {"sequence_number": 4, "note": "no error object"}, False),
@@ -3658,14 +3659,24 @@ async def test_a_passthrough_block_raised_before_a_responses_stream_sends_a_fram
         )
         yield
 
-    frames: Final = tuple(
-        [
-            frame.decode() if isinstance(frame, bytes) else frame
-            async for frame in select_data_generator(
-                response=upstream(), user_api_key_dict=_user_auth(), request_data={}, responses_stream_errors=True
-            )
-        ]
+    request: Final = Request({"type": "http", "method": "POST", "path": "/v1/responses", "headers": []})
+    response: Final = await create_response(
+        generator=select_data_generator(
+            response=upstream(),
+            user_api_key_dict=_user_auth(),
+            request_data={},
+            request=request,
+            responses_stream_errors=True,
+        ),
+        request=request,
+        media_type="text/event-stream",
+        headers={},
     )
+    assert isinstance(response, StreamingResponse)
+    assert response.status_code == 200
+    frames: Final = [
+        frame if isinstance(frame, str) else bytes(frame).decode() async for frame in response.body_iterator
+    ]
     events: Final = [
         json.loads(line.removeprefix("data: ")) for line in "".join(frames).splitlines() if line.startswith("data: {")
     ]
