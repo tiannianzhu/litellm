@@ -3073,27 +3073,31 @@ async def test_streamed_error_body_masks_a_short_key_parameter_at_the_end_of_a_m
     }
 
 
-async def _streamed_error_messages(body: str) -> tuple[str, str]:
+async def _streamed_error_messages(body: str, *, stream: bool = True) -> tuple[str, str]:
     sync_handler: Final = HTTPHandler(client=httpx.Client(transport=_streamed_error_transport(body)))
     async_handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_streamed_error_transport(body)))
     with pytest.raises(MaskedHTTPStatusError) as sync_streamed:
-        sync_handler.post("https://upstream.test/v1", stream=True)
+        sync_handler.post("https://upstream.test/v1", stream=stream)
     with pytest.raises(MaskedHTTPStatusError) as async_streamed:
-        await async_handler.post("https://upstream.test/v1", stream=True)
+        await async_handler.post("https://upstream.test/v1", stream=stream)
     return (
-        json.loads(sync_streamed.value.text)["error"]["message"],
-        json.loads(async_streamed.value.text)["error"]["message"],
+        sync_streamed.value.response.json()["error"]["message"],
+        async_streamed.value.response.json()["error"]["message"],
     )
 
 
 @pytest.mark.asyncio
-async def test_streamed_error_body_masks_a_quoted_key_parameter_and_keeps_the_rest():
+@pytest.mark.parametrize("stream", [True, False], ids=["streamed", "buffered"])
+async def test_streamed_error_body_masks_a_quoted_key_parameter_and_keeps_the_rest(stream: bool):
     other_key: Final = "other" + "-tenant key, second half"
     message: Final = (
         f"denied key=\"{other_key}\" and key='{other_key}' and key=first,{other_key[:12]} for model x, limit: 10"
     )
     masked: Final = "denied key=\"[REDACTED_API_KEY]\" and key='[REDACTED_API_KEY]' and key=[REDACTED_API_KEY] for model x, limit: 10"
-    assert await _streamed_error_messages(json.dumps({"error": {"code": 429, "message": message}})) == (masked, masked)
+    assert await _streamed_error_messages(json.dumps({"error": {"code": 429, "message": message}}), stream=stream) == (
+        masked,
+        masked,
+    )
 
 
 @pytest.mark.asyncio

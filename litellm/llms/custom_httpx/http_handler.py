@@ -761,14 +761,17 @@ def _masked_key_parameter(found: re.Match[str]) -> str:
     return f"key={found.group('open') or ''}{_REDACTED_API_KEY}"
 
 
+def _mask_error_body(body: str) -> str:
+    return _KEY_PARAMETER_VALUE.sub(_masked_key_parameter, body)
+
+
 def decode_streamed_error_body(body: bytes) -> str:
-    return _KEY_PARAMETER_VALUE.sub(_masked_key_parameter, body.decode("utf-8", errors="replace"))
+    return _mask_error_body(body.decode("utf-8", errors="replace"))
 
 
-def _safe_get_response_text(response: httpx.Response) -> str:
-    """Safely read response text, falling back to empty string on decoding errors."""
+def _masked_response_text(response: httpx.Response) -> str:
     try:
-        return response.text
+        return _mask_error_body(response.text)
     except Exception:
         return ""
 
@@ -819,7 +822,7 @@ def _raise_masked_sync_error(e: httpx.HTTPStatusError, stream: bool) -> NoReturn
                 e.response.close()
             except Exception:
                 pass
-    _text: Final = mask_sensitive_info(_safe_get_response_text(e.response))
+    _text: Final = _masked_response_text(e.response)
     raise MaskedHTTPStatusError(e, message=_text, text=_text) from None
 
 
@@ -871,7 +874,7 @@ async def _raise_masked_async_error(e: httpx.HTTPStatusError, stream: bool) -> N
                 await e.response.aclose()
             except Exception:
                 pass
-    _text: Final = mask_sensitive_info(_safe_get_response_text(e.response))
+    _text: Final = _masked_response_text(e.response)
     raise MaskedHTTPStatusError(e, message=_text, text=_text) from None
 
 
@@ -920,10 +923,7 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
         # `.content` returns already-decoded bytes, so we must strip transport
         # encoding headers before rebuilding the Response (otherwise httpx will
         # try to decode the bytes a second time and raise DecodingError).
-        try:
-            response_content = original_error.response.content
-        except Exception:
-            response_content = b""
+        response_content: Final = _masked_response_text(original_error.response).encode("utf-8")
 
         response_headers: Final = {
             k: v
@@ -943,19 +943,14 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
             content=request_content,
         )
 
-        super().__init__(
-            message=masked_original_message,
+        masked_response: Final = httpx.Response(
+            status_code=original_error.response.status_code,
+            content=response_content,
+            headers=response_headers,
             request=masked_request,
-            # Attach the masked request so `response.request` is set — otherwise
-            # downstream code that inspects err.response.request (e.g.
-            # exception_mapping_utils) hits `RuntimeError: .request not set`.
-            response=httpx.Response(
-                status_code=original_error.response.status_code,
-                content=response_content,
-                headers=response_headers,
-                request=masked_request,
-            ),
         )
+        masked_response.encoding = "utf-8"
+        super().__init__(message=masked_original_message, request=masked_request, response=masked_response)
         self.message = message
         self.text = text
         self.status_code = original_error.response.status_code
