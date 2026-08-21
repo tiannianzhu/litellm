@@ -1960,14 +1960,15 @@ async def _preflight_failure_request_data(
     request: Request, route: str, cached_key: UserAPIKeyAuth
 ) -> Mapping[str, object]:
     from litellm.proxy.common_request_processing import resolve_litellm_call_id
-    from litellm.proxy.litellm_pre_call_utils import get_chain_id_from_headers, key_and_team_logging_fields
+    from litellm.proxy.litellm_pre_call_utils import key_and_team_logging_fields, session_id_from_normalized_headers
     from litellm.proxy.proxy_server import proxy_config
     from litellm.proxy.utils import (
         _call_type_for_route,  # pyright: ignore[reportPrivateUsage]  # share proxy failure route classification
     )
 
     body: Final = await _small_preflight_failure_json(request)
-    chain_id: Final = get_chain_id_from_headers(dict(request.headers))
+    trace_id: Final = request.headers.get("x-litellm-trace-id")
+    session_id: Final = session_id_from_normalized_headers(request.headers)
     model: Final = _preflight_failure_model(body, route, request, cached_key.team_id)
     call_type: Final = _call_type_for_route(route, method=request.method)
     _seed_request_destinations(cached_key, request)
@@ -1979,11 +1980,11 @@ async def _preflight_failure_request_data(
             {
                 "metadata": {
                     **(metadata if isinstance(metadata := body.get("metadata"), Mapping) else {}),
-                    "trace_id": chain_id,
-                    "session_id": chain_id,
+                    **({"trace_id": trace_id} if trace_id else {}),
+                    **({"session_id": session_id} if session_id else {}),
                 }
             }
-            if chain_id
+            if trace_id or session_id
             else {}
         ),
         "litellm_call_id": resolve_litellm_call_id(request.headers.get("x-litellm-call-id")),

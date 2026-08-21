@@ -12720,7 +12720,9 @@ async def test_blocked_cached_key_is_refused_before_the_body_is_read() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("body_mode", ("small-json", "large-unread", "stalled", "laya", "bespoke"))
+@pytest.mark.parametrize(
+    "body_mode", ("small-json", "large-unread", "stalled", "laya", "bespoke", "trace-only", "both-ids")
+)
 @pytest.mark.parametrize("blocked", (True, False), ids=("blocked", "rate-limited"))
 async def test_preflight_rejection_preserves_failure_logging_context(body_mode: str, blocked: bool) -> None:
     from litellm.proxy.utils import hash_token
@@ -12770,6 +12772,13 @@ async def test_preflight_rejection_preserves_failure_logging_context(body_mode: 
             return await upload.get()
         return {"type": "http.request", "body": body, "more_body": False}
 
+    identity_headers: Final = (
+        ((b"x-litellm-trace-id", b"caller-trace"), (b"x-litellm-session-id", b"header-session"))
+        if body_mode == "both-ids"
+        else ((b"x-litellm-trace-id", b"caller-trace"),)
+        if body_mode == "trace-only"
+        else ()
+    )
     request: Final = Request(
         {
             "type": "http",
@@ -12782,6 +12791,7 @@ async def test_preflight_rejection_preserves_failure_logging_context(body_mode: 
                     str(len(body) if body_mode == "small-json" else 2 if body_mode == "stalled" else 8388608).encode(),
                 ),
                 (b"x-litellm-call-id", b"caller-call-id"),
+                *identity_headers,
             ],
         },
         receive=receive,
@@ -12812,6 +12822,10 @@ async def test_preflight_rejection_preserves_failure_logging_context(body_mode: 
         assert data["metadata"]["trace_user_id"] == "caller-user"
     else:
         assert "model" not in data
+    if body_mode == "trace-only":
+        assert data["metadata"] == {"trace_id": "caller-trace"}
+    if body_mode == "both-ids":
+        assert data["metadata"] == {"trace_id": "caller-trace", "session_id": "header-session"}
 
 
 @pytest.mark.asyncio
