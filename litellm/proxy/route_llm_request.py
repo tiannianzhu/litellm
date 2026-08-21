@@ -351,7 +351,9 @@ GENERATE_CONTENT_SPEND_ENDPOINTS: Final = MappingProxyType(
         "agenerate_content_stream": "/models/{model}:streamGenerateContent",
     }
 )
-_SPEND_ENDPOINT_BY_CALL_TYPE: Final = MappingProxyType({**ROUTE_ENDPOINT_MAPPING, **GENERATE_CONTENT_SPEND_ENDPOINTS})
+_SPEND_ENDPOINT_BY_CALL_TYPE: Final = MappingProxyType(
+    {**ROUTE_ENDPOINT_MAPPING, **GENERATE_CONTENT_SPEND_ENDPOINTS, "anthropic_messages": "/messages"}
+)
 
 
 def spend_endpoint(call_type: str, metadata: Mapping[str, object]) -> str | None:
