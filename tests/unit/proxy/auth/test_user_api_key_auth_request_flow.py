@@ -45,7 +45,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm._internal_context import current_request_parent_otel_span
 from litellm.proxy import utils as proxy_utils
 from litellm.caching.dual_cache import DualCache
-from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
+from litellm.constants import CALLER_SESSION_ID_METADATA_KEY, LITELLM_PROXY_MASTER_KEY_ALIAS
 from litellm.proxy.common_utils.user_api_key_cache import (
     NO_TEAM_MEMBERSHIP_SENTINEL,
     UserApiKeyCache,
@@ -12748,10 +12748,13 @@ class _FailureCallbackRequestRecorder(CustomLogger):
         self.failure_event_logged.set()
 
 
-@pytest.mark.parametrize("request_correlation_in_logs", [False, True])
+@pytest.mark.parametrize(
+    ("request_correlation_in_logs", "explicit_session"),
+    [(False, None), (True, None), (True, "header-session"), (True, "caller-trace")],
+)
 @pytest.mark.asyncio
 async def test_rate_limited_key_refused_before_the_body_keeps_its_safe_request_headers_in_failure_callbacks(
-    monkeypatch: pytest.MonkeyPatch, request_correlation_in_logs: bool
+    monkeypatch: pytest.MonkeyPatch, request_correlation_in_logs: bool, explicit_session: str | None
 ) -> None:
     from litellm.proxy.utils import ProxyLogging, hash_token
 
@@ -12788,6 +12791,11 @@ async def test_rate_limited_key_refused_before_the_body_keeps_its_safe_request_h
     async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": body, "more_body": False}
 
+    session_headers: Final = (
+        ((b"x-litellm-session-id", explicit_session.encode()), (b"langfuse_session_id", b"other-session"))
+        if explicit_session
+        else ()
+    )
     request: Final = Request(
         {
             "type": "http",
@@ -12802,6 +12810,7 @@ async def test_rate_limited_key_refused_before_the_body_keeps_its_safe_request_h
                 (b"content-length", str(len(body)).encode()),
                 (b"x-request-source", b"nightly-batch"),
                 (b"x-litellm-trace-id", b"caller-trace"),
+                *session_headers,
             ],
         },
         receive=receive,
@@ -12832,6 +12841,7 @@ async def test_rate_limited_key_refused_before_the_body_keeps_its_safe_request_h
             "content-length": str(len(body)),
             "x-request-source": "nightly-batch",
             "x-litellm-trace-id": "caller-trace",
+            **{key.decode(): value.decode() for key, value in session_headers},
         },
     }
     assert recorder.seen == {
@@ -12843,7 +12853,7 @@ async def test_rate_limited_key_refused_before_the_body_keeps_its_safe_request_h
             "trace_user_id": "caller-trace-user",
             "tags": ["caller-tag"],
         },
-        "caller_session": "caller-session",
+        "caller_session": explicit_session or "caller-session",
     }
 
 
@@ -12928,7 +12938,9 @@ async def test_cached_key_refused_before_the_body_keeps_its_status_when_config_t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("body_mode", ("small-json", "large-unread", "stalled", "laya", "bespoke"))
+@pytest.mark.parametrize(
+    "body_mode", ("small-json", "large-unread", "stalled", "laya", "bespoke", "trace-only", "both-ids")
+)
 @pytest.mark.parametrize("blocked", (True, False), ids=("blocked", "rate-limited"))
 async def test_preflight_rejection_preserves_failure_logging_context(body_mode: str, blocked: bool) -> None:
     from litellm.proxy.utils import hash_token
@@ -12978,6 +12990,13 @@ async def test_preflight_rejection_preserves_failure_logging_context(body_mode: 
             return await upload.get()
         return {"type": "http.request", "body": body, "more_body": False}
 
+    identity_headers: Final = (
+        ((b"x-litellm-trace-id", b"caller-trace"), (b"x-litellm-session-id", b"header-session"))
+        if body_mode == "both-ids"
+        else ((b"x-litellm-trace-id", b"caller-trace"),)
+        if body_mode == "trace-only"
+        else ()
+    )
     request: Final = Request(
         {
             "type": "http",
@@ -12990,6 +13009,7 @@ async def test_preflight_rejection_preserves_failure_logging_context(body_mode: 
                     str(len(body) if body_mode == "small-json" else 2 if body_mode == "stalled" else 8388608).encode(),
                 ),
                 (b"x-litellm-call-id", b"caller-call-id"),
+                *identity_headers,
             ],
         },
         receive=receive,
@@ -13020,6 +13040,14 @@ async def test_preflight_rejection_preserves_failure_logging_context(body_mode: 
         assert data["metadata"]["trace_user_id"] == "caller-user"
     else:
         assert "model" not in data
+    if body_mode == "trace-only":
+        assert data["metadata"] == {"trace_id": "caller-trace"}
+    if body_mode == "both-ids":
+        assert data["metadata"] == {
+            "trace_id": "caller-trace",
+            "session_id": "header-session",
+            CALLER_SESSION_ID_METADATA_KEY: "header-session",
+        }
 
 
 @pytest.mark.asyncio
