@@ -6,7 +6,6 @@ from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     PREVIOUS_RESPONSE_IDS_METADATA_KEY,
     SENT_SESSION_ID_PARAM_KEY,
-    SESSION_ID_FROM_TRACE_ID_PARAM_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, is_codex_user_agent
@@ -89,7 +88,7 @@ def _metadata_session_id(litellm_params: object) -> str | None:
 
 
 def get_caller_litellm_session_id(litellm_params: object | None) -> str | None:
-    if litellm_params is None or _get_value(litellm_params, SESSION_ID_FROM_TRACE_ID_PARAM_KEY):
+    if litellm_params is None:
         return None
     return _non_generated_litellm_session_id(litellm_params)
 
@@ -148,13 +147,10 @@ def _resolve_caller_session(
 
 
 def get_caller_session_id(litellm_params: object | None) -> str | None:
-    """Resolve a caller conversation without accepting a generated session or a promoted trace id."""
+    """Resolve a caller conversation without accepting a generated session."""
     if litellm_params is None:
         return None
-    headers: Final = _request_headers(_get_value(litellm_params, "proxy_server_request"))
-    return _resolve_caller_session(
-        litellm_params, _metadata_values(litellm_params), (headers.get("x-litellm-trace-id"),)
-    )
+    return _resolve_caller_session(litellm_params, _metadata_values(litellm_params), ())
 
 
 def get_sent_session_id(litellm_params: object | None) -> str | None:

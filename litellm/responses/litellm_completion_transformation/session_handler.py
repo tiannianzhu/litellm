@@ -2,8 +2,10 @@ import asyncio
 import json
 import sys
 from bisect import bisect_left
+from collections import deque
 from collections.abc import Awaitable, Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import partial, reduce
 from itertools import accumulate, chain, repeat
 from types import MappingProxyType
@@ -351,6 +353,70 @@ class StoredTurns:
     proxy_server_requests: tuple[Mapping[str, object] | None, ...]
 
 
+def _same_spend_log_owner(first: Mapping[str, object], second: Mapping[str, object]) -> bool:
+    user: Final = first.get("user")
+    team_id: Final = first.get("team_id")
+    if user != second.get("user") or team_id != second.get("team_id"):
+        return False
+    api_key: Final = first.get("api_key")
+    return bool(user or team_id) or (api_key is not None and api_key == second.get("api_key"))
+
+
+def stored_request_id(row: Mapping[str, object]) -> str | None:
+    request_id: Final = row.get("request_id")
+    return request_id if isinstance(request_id, str) else None
+
+
+def stored_session_id(row: Mapping[str, object]) -> str | None:
+    session_id: Final = row.get("session_id")
+    return session_id if isinstance(session_id, str) else None
+
+
+def _stored_request_ids(turns: StoredTurns) -> tuple[str, ...]:
+    return tuple(request_id for row in turns.spend_logs if (request_id := stored_request_id(row)) is not None)
+
+
+def _previous_stored_responses(turns: StoredTurns) -> Iterator[str]:
+    for request in turns.proxy_server_requests:
+        if request is not None and isinstance(previous := request.get("previous_response_id"), str) and previous:
+            yield previous
+
+
+def _normalized_end_time(value: object) -> datetime | None:
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    if not isinstance(value, str):
+        return None
+    try:
+        return _normalized_end_time(
+            datetime.fromisoformat(value.removesuffix("Z") + "+00:00" if value.endswith("Z") else value)
+        )
+    except ValueError:
+        return None
+
+
+def _stored_end_time(row: Mapping[str, object]) -> tuple[int, datetime]:
+    end_time: Final = _normalized_end_time(row.get("endTime"))
+    return (0, end_time) if end_time is not None else (1, datetime.max.replace(tzinfo=timezone.utc))
+
+
+def _ordered_stored_turns(batches: Sequence[StoredTurns]) -> StoredTurns:
+    if len(batches) == 1:
+        return batches[0]
+    pairs: Final = tuple(
+        chain.from_iterable(zip(batch.spend_logs, batch.proxy_server_requests, strict=True) for batch in batches)
+    )
+    unique: Final = {
+        (stored_request_id(row), index if stored_request_id(row) is None else 0): (row, request)
+        for index, (row, request) in enumerate(pairs)
+    }
+    ordered: Final = sorted(unique.values(), key=lambda pair: _stored_end_time(pair[0]))
+    return StoredTurns(
+        spend_logs=tuple(row for row, _ in ordered),
+        proxy_server_requests=tuple(request for _, request in ordered),
+    )
+
+
 def _compaction_point(
     index: int, spend_log: Mapping[str, object], proxy_server_request: Mapping[str, object] | None
 ) -> _ReplayStart | None:
@@ -422,7 +488,7 @@ def _holds_compaction_point(
     )
 
 
-def _referenced_request_ids(previous_response_id: str, client_response_ids: tuple[str, ...]) -> tuple[str, ...]:
+def referenced_request_ids(previous_response_id: str, client_response_ids: tuple[str, ...]) -> tuple[str, ...]:
     decoded_response_id: Final = ResponsesAPIRequestUtils.decode_responses_api_response_id(previous_response_id)
     response_id: Final = decoded_response_id.get("response_id", previous_response_id)
     return tuple(dict.fromkeys((response_id, previous_response_id, *client_response_ids)))
@@ -731,7 +797,7 @@ _SAME_OWNER_AS_REFERENCED: Final = """
 
 _OWNER_SCOPED_QUERY: Final = """
     WITH matching_session AS (
-        SELECT session_id, api_key, "user", team_id, "endTime"
+        SELECT request_id, session_id, api_key, "user", team_id, "endTime"
         FROM "LiteLLM_SpendLogs"
         WHERE request_id = ANY($1::text[])
     )
@@ -749,8 +815,16 @@ class _ReadSpendLogs(Protocol):
 _SESSION_ID_INDEX_LOOKUP: Final = "logs.session_id IN (SELECT session_id FROM matching_session) AND"
 
 _SESSION_QUERY: Final = _OWNER_SCOPED_QUERY.format(
-    same_owner=_SESSION_ID_INDEX_LOOKUP
-    + _SAME_OWNER_AS_REFERENCED.format(same_conversation="matching_session.session_id = logs.session_id")
+    same_owner=(
+        "(logs.session_id IN (SELECT session_id FROM matching_session) "
+        "OR logs.request_id IN (SELECT request_id FROM matching_session WHERE session_id IS NULL)) AND"
+    )
+    + _SAME_OWNER_AS_REFERENCED.format(
+        same_conversation=(
+            "(matching_session.session_id = logs.session_id OR "
+            "(matching_session.session_id IS NULL AND matching_session.request_id = logs.request_id))"
+        )
+    )
 )
 
 _PATH_QUERY: Final = _OWNER_SCOPED_QUERY.format(
@@ -839,7 +913,7 @@ class ResponsesSessionHandler:
 
         proxy_server_requests: Final = turns.proxy_server_requests
         replayable_turns: Final = _turns_through_referenced_response(
-            all_spend_logs, _referenced_request_ids(previous_response_id, client_response_ids)
+            all_spend_logs, referenced_request_ids(previous_response_id, client_response_ids)
         )
         referenced_turn: Final = all_spend_logs[replayable_turns - 1] if all_spend_logs else None
         start: Final = _replay_start(
@@ -886,7 +960,7 @@ class ResponsesSessionHandler:
         )
         return ChatCompletionSession(
             messages=chat_completion_message_history,
-            litellm_session_id=None if referenced_turn is None else referenced_turn.get("session_id"),
+            litellm_session_id=None if referenced_turn is None else stored_session_id(referenced_turn),
             instructions=_latest_replayable_instructions(proxy_server_requests),
             replays_redacted_turns=any(map(_is_redacted_request, proxy_server_requests[start.index : replayed_turns])),
             replayed_replies=_replies_through(start, replayed_turns),
@@ -897,7 +971,7 @@ class ResponsesSessionHandler:
                     )
                 )
                 if all_spend_logs
-                else _referenced_request_ids(previous_response_id, client_response_ids)
+                else referenced_request_ids(previous_response_id, client_response_ids)
             ),
         )
 
@@ -906,9 +980,54 @@ class ResponsesSessionHandler:
         previous_response_id: str,
         client_response_ids: tuple[str, ...] = (),
     ) -> StoredTurns:
+        current: Final = await ResponsesSessionHandler._load_stored_turns(previous_response_id, client_response_ids)
+        if not current.spend_logs:
+            return current
+
+        anchor_ids: Final = referenced_request_ids(previous_response_id, client_response_ids)
+        anchor: Final = next(
+            (row for row in current.spend_logs if stored_request_id(row) in anchor_ids), current.spend_logs[-1]
+        )
+        if _stored_previous_response_ids(anchor) is not None:
+            return current
+
+        batches: Final[list[StoredTurns]] = [current]  # mutable-ok: append independently loaded ancestor groups
+        visited: Final[set[str]] = set(_stored_request_ids(current))  # mutable-ok: bound cycles in stored links
+        pending: Final[deque[str]] = deque(_previous_stored_responses(current))  # mutable-ok: queue ancestor lookups
+
+        async def load_ancestor(previous: str) -> None:
+            referenced: Final = referenced_request_ids(previous, ())
+            seen: Final = not visited.isdisjoint(referenced)
+            visited.update(referenced)
+            if seen:
+                return
+            prior: Final = await ResponsesSessionHandler._load_stored_turns(previous, (), owner=anchor)
+            if not any(stored_request_id(row) in referenced for row in prior.spend_logs):
+                return
+            end: Final = _turns_through_referenced_response(prior.spend_logs, referenced)
+            earlier: Final = StoredTurns(prior.spend_logs[:end], prior.proxy_server_requests[:end])
+            batches.append(earlier)
+            visited.update(_stored_request_ids(earlier))
+            pending.extend(_previous_stored_responses(earlier))
+
+        while pending:
+            await load_ancestor(pending.popleft())
+        return _ordered_stored_turns(batches)
+
+    @staticmethod
+    async def _load_stored_turns(
+        previous_response_id: str,
+        client_response_ids: tuple[str, ...],
+        *,
+        owner: Mapping[str, object] | None = None,
+    ) -> StoredTurns:
         spend_logs: Final = _conversation_turns(
-            await ResponsesSessionHandler.get_all_spend_logs_for_previous_response_id(
-                previous_response_id, client_response_ids
+            tuple(
+                spend_log
+                for spend_log in await ResponsesSessionHandler.get_all_spend_logs_for_previous_response_id(
+                    previous_response_id, client_response_ids
+                )
+                if owner is None or _same_spend_log_owner(owner, spend_log)
             )
         )
         return StoredTurns(
@@ -928,7 +1047,7 @@ class ResponsesSessionHandler:
         client_response_ids: tuple[str, ...] = (),
     ) -> tuple[Mapping[str, object], ...]:
         turns: Final = _turns_through_referenced_response(
-            stored_turns.spend_logs, _referenced_request_ids(previous_response_id, client_response_ids)
+            stored_turns.spend_logs, referenced_request_ids(previous_response_id, client_response_ids)
         )
         return tuple(
             chain.from_iterable(
@@ -1211,6 +1330,8 @@ class ResponsesSessionHandler:
     async def get_all_spend_logs_for_previous_response_id(
         previous_response_id: str,
         client_response_ids: tuple[str, ...] = (),
+        *,
+        include_session_history: bool = True,
     ) -> Sequence[Mapping[str, object]]:
         """
         Get all spend logs for a previous response id
@@ -1246,7 +1367,7 @@ class ResponsesSessionHandler:
 
         verbose_proxy_logger.debug("decoding response id=%s", previous_response_id)
 
-        request_ids: Final = list(_referenced_request_ids(previous_response_id, client_response_ids))
+        request_ids: Final = list(referenced_request_ids(previous_response_id, client_response_ids))
         response_id: Final = request_ids[0]
         if prisma_client is None:
             return []
@@ -1259,6 +1380,8 @@ class ResponsesSessionHandler:
             referenced_rows = await read_spend_logs(_REFERENCED_ROWS_QUERY, request_ids)
             if not referenced_rows:
                 continue
+            if not include_session_history:
+                return await _spend_logs_along(read_spend_logs, request_ids, tuple(request_ids))
             path = _path_through_referenced_rows(referenced_rows, request_ids)
             spend_logs = (
                 await _with_turns_before_missed_lookups(

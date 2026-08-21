@@ -448,7 +448,8 @@ async def test_execute_search_keeps_the_parents_ids_and_passes_on_only_a_session
     await logger._execute_search("what is litellm", kwargs=parent_kwargs)
 
     forwarded = mock_asearch.await_args.kwargs
-    assert forwarded["litellm_trace_id"] == forwarded["litellm_session_id"] == "trace-abc"
+    assert forwarded["litellm_trace_id"] == "trace-abc"
+    assert forwarded.get("litellm_session_id") == parent_kwargs.get("litellm_session_id")
     assert get_sent_session_id(get_litellm_params(**forwarded)) == session
 
 
