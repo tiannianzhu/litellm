@@ -32,6 +32,7 @@ from litellm.integrations.code_interpreter_interception.handler import (
     CodeInterpreterInterceptionLogger,
 )
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.websearch_interception.handler import WebSearchInterceptionLogger
 from litellm.litellm_core_utils.allowed_tools_tool_choice import tool_calls_the_choice_excludes
 from litellm.litellm_core_utils.chat_completion_agentic_loop import replay_billed_for_every_round
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -1850,11 +1851,15 @@ class _SuccessLogRecorder(CustomLogger):
         return tuple(payload for logged_call_id, payload in self.logged if logged_call_id == litellm_call_id)
 
 
-def _intercepting_with_recorder(monkeypatch: pytest.MonkeyPatch) -> _SuccessLogRecorder:
+def _intercepting_with_recorder(
+    monkeypatch: pytest.MonkeyPatch, *earlier_callbacks: CustomLogger
+) -> _SuccessLogRecorder:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     recorder: Final = _SuccessLogRecorder()
     monkeypatch.setattr(
-        litellm, "callbacks", [CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox()), recorder]
+        litellm,
+        "callbacks",
+        [*earlier_callbacks, CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox()), recorder],
     )
     return recorder
 
@@ -1969,12 +1974,18 @@ async def test_a_native_responses_request_logs_every_model_call_of_the_code_inte
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "rounds",
-    [((150_000, 10),), ((150_000, 10), (150_000, 10))],
-    ids=["no_code_run", "rounds_under_the_long_context_tier"],
+    ("rounds", "web_search_enabled"),
+    (
+        pytest.param(((150_000, 10),), False, id="no_code_run"),
+        pytest.param(((150_000, 10), (150_000, 10)), False, id="rounds_under_the_long_context_tier"),
+        pytest.param(((150_000, 10), (150_000, 10)), True, id="web_search_converts_the_stream"),
+    ),
 )
 async def test_a_streamed_native_responses_request_prices_each_model_call_of_the_code_interpreter_loop_at_its_own_tier(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, rounds: Sequence[tuple[int, int]]
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    rounds: Sequence[tuple[int, int]],
+    web_search_enabled: bool,
 ):
     litellm.register_model(
         {
@@ -1987,21 +1998,28 @@ async def test_a_streamed_native_responses_request_prices_each_model_call_of_the
             }
         }
     )
-    recorder: Final = _intercepting_with_recorder(monkeypatch)
-    respx_mock.post(f"{_VLLM_API_BASE}/responses").mock(side_effect=_provider_replies(_responses_round, rounds))
-    litellm_call_id: Final = f"ci-responses-stream-{len(rounds)}"
+    web_search_callbacks: Final = (
+        (WebSearchInterceptionLogger(enabled_providers=["hosted_vllm"]),) if web_search_enabled else ()
+    )
+    web_search_tools: Final = ({"type": "web_search"},) if web_search_enabled else ()
+    recorder: Final = _intercepting_with_recorder(monkeypatch, *web_search_callbacks)
+    provider: Final = respx_mock.post(f"{_VLLM_API_BASE}/responses").mock(
+        side_effect=_provider_replies(_responses_round, rounds)
+    )
+    litellm_call_id: Final = f"ci-responses-stream-{len(rounds)}-{web_search_enabled}"
 
     stream: Final = await litellm.aresponses(
         model="hosted_vllm/tiered-model",
         api_base=_VLLM_API_BASE,
         api_key="transport-only",
         input="compute",
-        tools=list(_CODE_INTERPRETER_TOOLS),
+        tools=[*_CODE_INTERPRETER_TOOLS, *web_search_tools],
         stream=True,
         litellm_call_id=litellm_call_id,
     )
     events: Final = [event async for event in stream]
 
+    assert provider.call_count == len(rounds)
     completed: Final = next(event for event in events if getattr(event, "type", None) == "response.completed")
     usage: Final = completed.response.usage
     assert (usage.input_tokens, usage.output_tokens) == _usage_of_every_round(rounds)
