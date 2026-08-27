@@ -157,6 +157,86 @@ async def test_duplicate_rows_in_one_flush_keep_first_accounting_payload(deliver
     )
 
 
+@pytest.mark.parametrize("flush", ["together", "separate", "retry", "parked"])
+@pytest.mark.asyncio
+async def test_unbilled_failure_does_not_repeat_completed_usage(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma, flush: str
+) -> None:
+    from psycopg.types.json import Jsonb
+
+    from litellm.accounting.delivery_projection import project_deliveries
+
+    def enqueue(delivery_id: str, payload: Mapping[str, object]) -> None:
+        delivery_database.execute(
+            'INSERT INTO "LiteLLM_SpendLogDelivery" (delivery_id, request_id, accounting_payload, is_batch) '
+            "VALUES (%s, %s, %s, false)",
+            (delivery_id, payload["request_id"], Jsonb(payload)),
+        )
+
+    async def counters(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> tuple[int | float, ...]:
+        await _charge_total(transaction, rows)
+        daily: Final = next(item for item in project_deliveries(rows) if item.table == "LiteLLM_DailyEndUserSpend")
+        values: Final = dict(daily.increments)
+        return tuple(values[key] for key in ("api_requests", "failed_requests", "prompt_tokens", "completion_tokens"))
+
+    success: Final = {
+        **_row("shared"),
+        "call_type": "aresponses",
+        "model": "fixture",
+        "model_group": "fixture",
+        "custom_llm_provider": "hosted_vllm",
+        "api_key": "fixture",
+        "end_user": "caller",
+        "status": "success",
+        "metadata": {
+            "status": "success",
+            "accounting_customer_margin_spend": 0.05,
+            "accounting_windows": [
+                {
+                    "entity_type": "key",
+                    "entity_id": "fixture",
+                    "window_duration": "1d",
+                    "window_start": "2026-11-02T00:00:00+00:00",
+                }
+            ],
+        },
+        "prompt_tokens": 30,
+        "completion_tokens": 12,
+        "request_duration_ms": 100,
+    }
+    failure: Final = {
+        **success,
+        "status": "failure",
+        "metadata": {"status": "failure", "accounting_customer_margin_spend": 0.0, "accounting_windows": []},
+        "spend": 0.0,
+        "request_duration_ms": 115,
+    }
+    worker: Final = AccountingDeliveryRepository(delivery_client)
+    enqueue("completed", success)
+    if flush == "separate":
+        assert (await worker.apply_pending(counters)).committed == ((1, 0, 30, 12),)
+    if flush in ("retry", "parked"):
+        delivery_database.execute('UPDATE "LiteLLM_SpendLogDelivery" SET attempts = 1')
+    enqueue("late-failure", failure)
+    result: Final = await worker.apply_pending(counters, retry_only=False)
+    assert result.committed == (((1, 0, 30, 12),) if flush == "together" else ())
+    if flush in ("retry", "parked"):
+        assert result.deferred == 1
+        if flush == "parked":
+            delivery_database.execute("""UPDATE "LiteLLM_SpendLogDelivery" SET state = 'parked' WHERE attempts = 1""")
+        else:
+            assert (await worker.apply_pending(counters, retry_only=True)).committed == ((1, 0, 30, 12),)
+        delivery_database.execute("""UPDATE "LiteLLM_SpendLogDelivery" SET next_attempt_at = '-infinity'""")
+        assert (await worker.apply_pending(counters)).committed == (((1, 1, 30, 12),) if flush == "parked" else ())
+    assert (await worker.backlog()).pending_count == 0
+
+    enqueue("billable", {**failure, "spend": 0.25})
+    enqueue("other-call", {**failure, "startTime": "2026-11-02T12:00:01+00:00"})
+    enqueue("other-team", {**failure, "team_id": "another-team"})
+    assert (await worker.apply_pending(counters)).committed == ((3, 3, 90, 36),)
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (0.25 if flush == "parked" else 0.75,)
+
+
 @pytest.mark.parametrize(("legacy_spend", "accepted"), [(0.5, 0), (0.0, 1)])
 @pytest.mark.asyncio
 async def test_batch_charged_before_the_ledger_is_not_charged_again(

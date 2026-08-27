@@ -46,11 +46,11 @@ _HARD_STOP_MARGIN_SECONDS: Final = 5.0
 
 
 def _filled(result: DeliveryBatchResult[object], batch_size: int) -> bool:
-    return result.applied + len(result.parked) >= batch_size
+    return result.applied + result.waiting_for_success + len(result.parked) >= batch_size
 
 
 def _progressed(result: DeliveryBatchResult[object]) -> bool:
-    return bool(result.applied or result.failed)
+    return bool(result.applied or result.failed or result.waiting_for_success)
 
 
 def _locked_teams(delivery: DeliveryProjection) -> tuple[str, ...]:

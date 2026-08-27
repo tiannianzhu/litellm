@@ -80,6 +80,7 @@ class DeliveryBatchResult(Generic[_Committed]):
     parked: tuple[str, ...] = ()
     error: str | None = None
     committed: tuple[_Committed, ...] = ()
+    waiting_for_success: int = 0
 
 
 class DeliveryBacklog(BaseModel):
@@ -118,6 +119,25 @@ _CLAIM_FRESH: Final = """SELECT delivery_id, attempts, accounting_payload::text 
 FROM "LiteLLM_SpendLogDelivery"
 WHERE state = 'pending' AND attempts <= 0 AND next_attempt_at <= (NOW() AT TIME ZONE 'UTC')
 ORDER BY next_attempt_at, delivery_id LIMIT $1::integer FOR UPDATE SKIP LOCKED"""
+_MATCHING_SUCCESSES: Final = """SELECT f.delivery_id,
+    bool_or(s.state = 'applied' OR s.delivery_id = ANY($2::text[])) AS confirmed
+FROM "LiteLLM_SpendLogDelivery" f
+JOIN "LiteLLM_SpendLogDelivery" s ON s.request_id = f.request_id
+WHERE f.delivery_id = ANY($1::text[]) AND NOT f.is_batch AND f.request_id <> ''
+  AND NOT s.is_batch AND s.state IN ('pending', 'applied') AND s.created_at <= f.created_at
+  AND s.accounting_payload->>'status' = 'success'
+  AND NULLIF(f.accounting_payload->>'startTime', '') IS NOT NULL
+  AND s.accounting_payload - ARRAY['status','spend','request_duration_ms','metadata']
+    = f.accounting_payload - ARRAY['status','spend','request_duration_ms','metadata']
+  AND s.accounting_payload #> '{metadata,accounting_entities}'
+    IS NOT DISTINCT FROM f.accounting_payload #> '{metadata,accounting_entities}'
+  AND s.accounting_payload #> '{metadata,user_api_key_customer_usage}'
+    IS NOT DISTINCT FROM f.accounting_payload #> '{metadata,user_api_key_customer_usage}'
+  AND s.accounting_payload #> '{metadata,internal_call_origin}'
+    IS NOT DISTINCT FROM f.accounting_payload #> '{metadata,internal_call_origin}'
+  AND s.accounting_payload #> '{metadata,billed_retry_attempt}'
+    IS NOT DISTINCT FROM f.accounting_payload #> '{metadata,billed_retry_attempt}'
+GROUP BY f.delivery_id"""
 _APPLIED: Final = """UPDATE "LiteLLM_SpendLogDelivery"
 SET state = 'applied', applied_at = (NOW() AT TIME ZONE 'UTC'), last_error = NULL
 WHERE delivery_id = ANY($1::text[]) AND state = 'pending' """
@@ -252,6 +272,7 @@ def _combined(results: tuple[DeliveryBatchResult[_Applied], ...]) -> DeliveryBat
         applied=sum(result.applied for result in results),
         failed=sum(result.failed for result in results),
         deferred=sum(result.deferred for result in results),
+        waiting_for_success=sum(result.waiting_for_success for result in results),
         parked=tuple(chain.from_iterable(result.parked for result in results)),
         error=next((result.error for result in results if result.error), None),
         committed=tuple(chain.from_iterable(result.committed for result in results)),
@@ -259,11 +280,35 @@ def _combined(results: tuple[DeliveryBatchResult[_Applied], ...]) -> DeliveryBat
 
 
 async def _apply(
-    transaction: LedgerTransaction, claimed: tuple[_Claim, ...], apply: _Apply[_Applied]
-) -> tuple[_Applied]:
-    applied: Final = await apply(transaction, tuple(projection for _, projection in claimed))
-    await transaction.execute_raw(_APPLIED, tuple(row.delivery_id for row, _ in claimed))
-    return (applied,)
+    transaction: LedgerTransaction, claimed: tuple[_Claim, ...], apply: _Apply[_Applied], parked: tuple[str, ...]
+) -> DeliveryBatchResult[_Applied]:
+    unbilled: Final = tuple(
+        row.delivery_id
+        for row, projection in claimed
+        if projection.row.get("call_type") == "aresponses"
+        and projection.row.get("status") == "failure"
+        and projection.row.get("spend") == 0
+    )
+    ids: Final = tuple(row.delivery_id for row, _ in claimed)
+    matches: Final = await transaction.query_raw(_MATCHING_SUCCESSES, unbilled, ids) if unbilled else ()
+    skipped: Final = frozenset(match["delivery_id"] for match in matches)
+    waiting: Final = frozenset(match["delivery_id"] for match in matches if not match["confirmed"])
+    projections: Final = tuple(projection for row, projection in claimed if row.delivery_id not in skipped)
+    committed: Final = (await apply(transaction, projections),) if projections else ()
+    settled: Final = tuple(identity for identity in ids if identity not in waiting)
+    if settled:
+        await transaction.execute_raw(_APPLIED, settled)
+    if waiting:
+        snapshot: Final = _snapshot(row for row, _ in claimed if row.delivery_id in waiting)
+        await transaction.execute_raw(_DEFERRED, snapshot, "PendingSuccess")
+    return DeliveryBatchResult(
+        applied=len(settled),
+        parked=parked,
+        committed=committed,
+        deferred=len(waiting),
+        waiting_for_success=len(waiting),
+        error="PendingSuccess" if waiting else None,
+    )
 
 
 class AccountingDeliveryRepository:
@@ -406,8 +451,7 @@ class AccountingDeliveryRepository:
             async with self._database.tx(timeout=timeout) as transaction:
                 await _end_statements_after(transaction, timeout)
                 claimed, parked = await claim(transaction)  # rebind-ok: retain claimed identities after rollback
-                committed: Final = await _apply(transaction, claimed, apply) if claimed else ()
-            return DeliveryBatchResult(applied=len(claimed), parked=parked, committed=committed)
+                return await _apply(transaction, claimed, apply, parked)
         except Exception as error:  # noqa: BLE001  # roll back all destinations before recording a retry
             if not claimed:
                 raise
@@ -444,7 +488,7 @@ class AccountingDeliveryRepository:
             if result is None:
                 yield DeliveryBatchResult(deferred=sum(len(rest) for rest in waiting[index:]), error=_DRAIN_SLOTS_BUSY)
                 return
-            contended += int(result.deferred > 0)
+            contended += int(result.deferred > result.waiting_for_success)
             yield result
 
     async def _apply_group(

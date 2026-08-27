@@ -496,6 +496,40 @@ async def _lock_teams(transaction: LedgerTransaction, deliveries: tuple[Delivery
     return tuple(str(delivery.row["request_id"]) for delivery in deliveries)
 
 
+class _PendingSuccessLedger(_TeamLedger):
+    def _payload(self, delivery_id: str) -> str:
+        if delivery_id.startswith("failure-"):
+            return json.dumps(
+                {"request_id": delivery_id, "call_type": "aresponses", "status": "failure", "spend": 0.0}
+            )
+        return super()._payload(delivery_id)
+
+    async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if query.startswith("SELECT f.delivery_id"):
+            return tuple({"delivery_id": identity, "confirmed": False} for identity in _ids(args[0]))
+        rows: Final = await super().query(query, *args)
+        if query.startswith("SELECT delivery_id, attempts, accounting_payload"):
+            return rows[: TypeAdapter(int).validate_python(args[0])]
+        return rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retried", [0, 1], ids=["new", "retried"])
+async def test_waiting_for_success_does_not_delay_the_next_batch(monkeypatch: pytest.MonkeyPatch, retried: int) -> None:
+    monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_BATCH_SIZE", "2")
+    monkeypatch.setattr("litellm.accounting.worker.time", SimpleNamespace(monotonic=lambda: 0.0))
+    ledger: Final = _PendingSuccessLedger(None, _lock_timeout(), "failure-1", "failure-2", "free-1", retried=retried)
+
+    await flush_accounting_deliveries(
+        DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+        _database_over(ledger),
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+    )
+
+    assert ledger.pending == ledger.deferred == {"failure-1", "failure-2"}
+    assert ledger.spend == {"free-key": 0.25}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retried", [0, 8], ids=["new", "retried"])
 async def test_a_team_whose_lock_is_held_does_not_hold_back_another_teams_spend_in_the_same_flush(retried: int) -> None:
