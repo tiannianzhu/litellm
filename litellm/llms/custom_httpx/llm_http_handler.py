@@ -3,6 +3,7 @@ import copy
 import inspect
 import json
 import ssl
+import time
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -49,7 +50,7 @@ import litellm
 import litellm.litellm_core_utils
 import litellm.types
 import litellm.types.utils
-from litellm._internal_context import internal_sub_call
+from litellm._internal_context import billed_separately
 from litellm._logging import redact_string, verbose_logger
 from litellm.anthropic_beta_headers_manager import (
     aload_beta_headers_config,
@@ -98,6 +99,8 @@ from litellm.litellm_core_utils.audio_utils.subtitle_utils import (
 )
 from litellm.litellm_core_utils.audio_utils.transcription_streaming import litellm_exception_mapper
 from litellm.litellm_core_utils.chat_completion_agentic_loop import (
+    agentic_plan_bills_every_round,
+    aggregate_agentic_followup,
     bill_first_round_on_failure,
     billed_responses_follow_up,
     holds_a_call_the_choice_excludes,
@@ -118,6 +121,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
 from litellm.litellm_core_utils.get_llm_provider_logic import get_provider_affinity_header
+from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.llm_request_utils import serialize_multipart_form_fields
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
 from litellm.litellm_core_utils.realtime_errors import (
@@ -186,6 +190,7 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
 from litellm.llms.custom_httpx.stream_close import aiter_bytes_then_close
+from litellm.responses.mcp.round_billing import price_of_every_round
 from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
     MockResponsesAPIStreamingIterator,
@@ -3752,6 +3757,11 @@ class BaseLLMHTTPHandler:
             and converted_stream_requested(agentic_kwargs)
             and not agentic_kwargs.get("_agentic_loop_depth")
         ):
+            if (
+                agentic_kwargs.get("_websearch_interception_converted_stream") is True
+                and price_of_every_round(get_hidden_params(result) or {}) is None
+            ):
+                logging_obj.record_agentic_loop_response(initial_response, time.time())
             return replay_billed_for_every_round(
                 replay_as_stream(response=self._completed_result_as_raw_response(result)), result, logging_obj
             )
@@ -6457,8 +6467,13 @@ class BaseLLMHTTPHandler:
             fingerprint=fingerprint,
         )
 
+        scope: Final = (
+            aggregate_agentic_followup(logging_obj.litellm_call_id)
+            if agentic_plan_bills_every_round(plan)
+            else billed_separately()
+        )
         try:
-            with internal_sub_call(logging_obj.litellm_call_id):
+            with scope:
                 response: Final[ResponsesAPIResponse | BaseResponsesAPIStreamingIterator] = await litellm.aresponses(
                     model=patch.model or model,
                     input=patch.messages,
@@ -6557,6 +6572,11 @@ class BaseLLMHTTPHandler:
             return FakeAnthropicMessagesStreamIterator(response=cast(AnthropicMessagesResponse, response))
         return response
 
+    @staticmethod
+    def _record_responses_agentic_round(response: object, logging_obj: LiteLLMLoggingObj, completed_at: float) -> None:
+        if isinstance(response, ResponsesAPIResponse):
+            logging_obj.record_agentic_loop_response(response, completed_at)
+
     async def _call_agentic_completion_hooks(
         self,
         response: object,
@@ -6593,6 +6613,7 @@ class BaseLLMHTTPHandler:
             ),
             "_agentic_loop_api_surface": api_surface,
         }
+        completed_at: Final = time.time()
 
         for callback in callbacks:
             if not isinstance(callback, CustomLogger) or (
@@ -6678,6 +6699,7 @@ class BaseLLMHTTPHandler:
                 callback.__class__.async_build_agentic_loop_plan is not CustomLogger.async_build_agentic_loop_plan
             )
             if not build_plan_overridden:
+                self._record_responses_agentic_round(response, logging_obj, completed_at)
                 agentic_result: object = _AGENTIC_HOOK_RESULT.validate_python(
                     await bill_first_round_on_failure(
                         callback.async_run_agentic_loop(
@@ -6739,6 +6761,8 @@ class BaseLLMHTTPHandler:
                 continue
 
             if api_surface == "responses":
+                if not agentic_plan_bills_every_round(plan):
+                    self._record_responses_agentic_round(response, logging_obj, completed_at)
                 return await bill_first_round_on_failure(
                     self._execute_responses_agentic_plan(
                         plan=plan,
