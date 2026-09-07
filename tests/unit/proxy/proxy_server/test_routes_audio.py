@@ -744,6 +744,7 @@ def test_audio_transcription_provider_failure_names_the_deployment_that_failed(
     respx_mock: respx.MockRouter,
     path: str,
 ) -> None:
+    monkeypatch.setattr(litellm, "cold_storage_custom_logger", "s3_v2")
     monkeypatch.setattr(proxy_server, "add_litellm_data_to_request", add_litellm_data_to_request)
     respx_mock.post(url__startswith=_PROVIDER_API_BASE).mock(
         return_value=httpx.Response(500, json={"error": {"type": "api_error", "message": "boom"}})
@@ -758,6 +759,50 @@ def test_audio_transcription_provider_failure_names_the_deployment_that_failed(
     assert response.status_code == 500, response.text
     assert response.headers["x-litellm-call-id"]
     assert response.headers["x-litellm-model-id"] == "transcription-model-id"
+    failure: Final = proxy_server.proxy_logging_obj.post_call_failure_hook.await_args.kwargs["request_data"]
+    fields: Final = _failure_fields_to_lift(failure)
+    log: Final = fields["standard_logging_object"]
+    assert log["metadata"]["cold_storage_object_key"].endswith(f"_{response.headers['x-litellm-call-id']}.json")
+    assert fields["start_time"].timestamp() <= log["startTime"]
+
+
+@pytest.mark.parametrize("cold_storage", [None, "s3_v2"])
+def test_audio_speech_provider_failure_keeps_the_call_timing_and_archive_key(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_speech: None,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    cold_storage: str | None,
+) -> None:
+    monkeypatch.setattr(litellm, "cold_storage_custom_logger", cold_storage)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    monkeypatch.setattr(proxy_server, "route_request", route_request)
+    respx_mock.post(url__startswith=_PROVIDER_API_BASE).mock(return_value=httpx.Response(502, text="Bad Gateway"))
+    with auth_as():
+        response: Final = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "openai/tts-1",
+                "input": "hi",
+                "voice": "alloy",
+                "api_base": _PROVIDER_API_BASE,
+                "api_key": "<API_KEY>",
+                "max_retries": 0,
+            },
+        )
+    assert response.status_code == 502, response.text
+    failure: Final = proxy_server.proxy_logging_obj.post_call_failure_hook.await_args.kwargs["request_data"]
+    fields: Final = _failure_fields_to_lift(failure)
+    log: Final = fields["standard_logging_object"]
+    assert fields["start_time"].timestamp() <= log["startTime"]
+    assert log["id"] == response.headers["x-litellm-call-id"]
+    key: Final = log["metadata"].get("cold_storage_object_key")
+    if cold_storage:
+        assert key.endswith(f"_{log['id']}.json")
+    else:
+        assert key is None
 
 
 def test_audio_transcription_failure_before_a_deployment_is_picked_names_no_deployment(

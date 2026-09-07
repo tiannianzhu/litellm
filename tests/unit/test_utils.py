@@ -4524,7 +4524,9 @@ async def test_aspeech_stream_closed_mid_clip_marks_the_spend_row_as_a_client_di
     row: Final = await asyncio.wait_for(spend_rows.rows.get(), timeout=5)
 
     assert row["status"] == "success"
-    assert json.loads(row["metadata"])["error_information"] == {
+    metadata: Final = json.loads(row["metadata"])
+    assert metadata["error_information"] is None
+    assert metadata["client_disconnect_information"] == {
         "error_code": "499",
         "error_message": "Client disconnected the request",
         "error_class": "ClientDisconnected",

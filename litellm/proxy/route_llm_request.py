@@ -1197,6 +1197,9 @@ async def _route_request_single_attempt(
 
     raise_if_mock_testing_params_disallowed(data, allowed=mock_testing_params_allowed())
 
+    if route_type in ("atranscription", "aspeech"):
+        data["litellm_logging_obj"] = _request_logging_obj(JSON_OBJECT_ADAPTER.validate_python(data), route_type)
+
     def direct_litellm_kwargs() -> Mapping[str, object]:
         return MappingProxyType(
             {
