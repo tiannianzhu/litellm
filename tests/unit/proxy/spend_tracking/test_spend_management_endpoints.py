@@ -4256,16 +4256,20 @@ class TestSpendLogsPayload:
                 }
             )
 
-            expected_payload_with_pod_routing: Final[SpendLogsPayload] = {
+            expected_metadata: Final = TypeAdapter(dict[str, object]).validate_json(expected_payload["metadata"])
+            expected_payload_with_runtime_metadata: Final[SpendLogsPayload] = {
                 **expected_payload,
-                "metadata": expected_payload["metadata"].replace(
-                    '"routing_decision": null, ',
-                    '"routing_decision": null, "kubernetes_pod_routing": null, ',
+                "metadata": json.dumps(
+                    {
+                        **expected_metadata,
+                        "kubernetes_pod_routing": None,
+                        "client_disconnect_information": None,
+                    }
                 ),
             }
             differences = _compare_nested_dicts(
                 payload,
-                expected_payload_with_pod_routing,
+                expected_payload_with_runtime_metadata,
                 ignore_keys=ignored_keys,
             )
             if differences:
