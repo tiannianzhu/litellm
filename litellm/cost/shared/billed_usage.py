@@ -136,6 +136,7 @@ class BilledUsage(TypedDict):
     """The quantities one call bills on each meter, the pricing core's ``TokenUsage`` document."""
 
     prompt_tokens: ReadOnly[int]
+    reported_completion_tokens: ReadOnly[int]
     input: ReadOnly[ModalityCounts]
     cache_read: ReadOnly[CacheReadCounts]
     cache_write: ReadOnly[CacheWriteCounts]
@@ -176,6 +177,7 @@ def billed_usage(usage: Usage) -> BilledUsage:
     )
     return BilledUsage(
         prompt_tokens=whole_token_count(usage.prompt_tokens),
+        reported_completion_tokens=whole_token_count(usage.completion_tokens),
         input=ModalityCounts(
             text=whole_token_count(prompt["text_tokens"]),
             audio=whole_token_count(prompt["audio_tokens"]),

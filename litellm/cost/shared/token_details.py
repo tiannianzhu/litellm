@@ -198,11 +198,21 @@ def _coerce_token_count(value: object) -> int:
     return value if isinstance(value, int) and value > 0 else 0
 
 
-def reasoning_token_count(usage: Usage) -> int:
-    parsed: Final = (
-        parse_completion_tokens_details(usage)["reasoning_tokens"] if usage.completion_tokens_details is not None else 0
+def reasoning_token_count(usage: Usage, *, uniform_output_rate: bool) -> int:
+    parsed: Final = parse_completion_tokens_details(usage) if usage.completion_tokens_details is not None else None
+    reasoning_tokens: Final = (parsed["reasoning_tokens"] if parsed is not None else 0) or _coerce_token_count(
+        getattr(usage, "reasoning_tokens", 0)
     )
-    return parsed or _coerce_token_count(getattr(usage, "reasoning_tokens", 0))
+    if not uniform_output_rate:
+        return reasoning_tokens
+    has_output_modalities: Final = (
+        parsed["audio_tokens"] != 0 or parsed["image_tokens"] != 0 or parsed["video_tokens"] != 0
+        if parsed is not None
+        else False
+    )
+    if has_output_modalities:
+        return reasoning_tokens
+    return min(max(0, reasoning_tokens), max(0, usage.completion_tokens))
 
 
 def cache_token_counts(usage: Usage) -> tuple[int, int, int, CacheCreationTokenDetails | None]:
