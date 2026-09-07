@@ -358,7 +358,12 @@ def get_token_type_cost_breakdown(
         )
     )
     return TokenTypeCostBreakdown(
-        reasoning_cost=float(reasoning_token_count(usage)) * rates.output_cost_per_reasoning_token,
+        reasoning_cost=float(
+            reasoning_token_count(
+                usage, uniform_output_rate=rates.output_cost_per_reasoning_token == rates.output_cost_per_token
+            )
+        )
+        * rates.output_cost_per_reasoning_token,
         cache_read_cost=(
             float(cache_read_tokens - cached_audio_tokens - cached_image_tokens) * rates.cache_read_input_token_cost
             + float(cached_audio_tokens) * rates.cache_read_input_audio_token_cost
