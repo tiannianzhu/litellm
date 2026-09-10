@@ -12,8 +12,9 @@ A fixed ``preStop`` sleep can not solve this: it has to be sized for the
 *worst-case* request, so it either wastes time on every routine shutdown or is
 too short for a long-running request. This manager instead drains based on the
 *actual* in-flight request counter (already tracked by
-``InFlightRequestsMiddleware``), so a pod terminates as soon as its real
-in-flight work is done — and never waits longer than ``GRACEFUL_SHUTDOWN_TIMEOUT``.
+``InFlightRequestsMiddleware``). The drain ends as soon as the counter reaches
+its target. Cancelled requests may get a short cleanup window beyond
+``GRACEFUL_SHUTDOWN_TIMEOUT`` before the proxy closes its dependencies.
 
 The state is process-scoped (class-level), matching the per-uvicorn-worker
 granularity of ``InFlightRequestsMiddleware``.
@@ -130,6 +131,8 @@ class GracefulShutdownManager:
         poll_interval: float = _DRAIN_POLL_INTERVAL,
         log_interval: float = _DRAIN_LOG_INTERVAL,
         clock: Callable[[], float] = time.monotonic,
+        *,
+        cancellation_grace: float = 0.0,
     ) -> int:
         """
         Poll the in-flight request counter until it reaches the drain target or
@@ -145,20 +148,18 @@ class GracefulShutdownManager:
             poll_interval: Seconds between counter polls.
             log_interval: Minimum seconds between ``drain_waiting`` log lines.
             clock: Monotonic clock shared with the shutdown timestamp.
+            cancellation_grace: Minimum time for cancelled requests to finish cleanup before lifespan teardown.
 
         Returns:
             Number of requests that drained while waiting (>= 0).
         """
-        # A preStop /health/drain hook and the lifespan SIGTERM handler both
-        # drain; once one has run, the other must not wait again, otherwise the
-        # effective window is 2x the timeout and terminationGracePeriodSeconds
-        # has to be doubled to avoid a mid-drain SIGKILL.
-        if cls._drain_performed:
+        # After preStop, only allow cancellation cleanup, never a second full drain.
+        if cls._drain_performed and not cancellation_grace:
             return 0
+        budget: Final = cls.remaining(clock=clock) if timeout is None else timeout
+        wait_seconds: Final = cancellation_grace if cls._drain_performed else max(cancellation_grace, budget)
         cls._drain_performed = True
 
-        if timeout is None:
-            timeout = cls.remaining(clock=clock)
         if count_fn is None:
             count_fn = get_in_flight_requests
 
@@ -170,7 +171,7 @@ class GracefulShutdownManager:
         initial: Final = count_fn()
         last_log = start
 
-        if timeout <= 0:
+        if wait_seconds <= 0:
             return max(0, initial - target)
 
         while True:
@@ -185,13 +186,13 @@ class GracefulShutdownManager:
                 return drained
 
             elapsed = clock() - start
-            if elapsed >= timeout:
+            if elapsed >= wait_seconds:
                 verbose_proxy_logger.warning(
                     "graceful_shutdown_timeout in_flight_requests=%s elapsed_s=%.2f "
                     "timeout_s=%s — proceeding with teardown",
                     current,
                     elapsed,
-                    timeout,
+                    wait_seconds,
                 )
                 return max(0, initial - current)
 

@@ -37,6 +37,8 @@ from pydantic import BaseModel
 from typing_extensions import TypedDict
 
 import litellm.proxy.proxy_server as ps
+from litellm.constants import GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS
+from litellm.litellm_core_utils.logging_worker import LoggingWorker
 from litellm.proxy.management_helpers.audit_logs import track_audit_task
 from litellm.proxy.proxy_server import (
     ProxyStartupEvent,
@@ -1067,6 +1069,42 @@ async def test_a_proxy_without_a_database_on_a_dst_host_sleeps_exactly_until_its
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pre_drained", [False, True])
+async def test_proxy_shutdown_keeps_sessions_open_for_cancelled_stream_cleanup(
+    monkeypatch: pytest.MonkeyPatch, pre_drained: bool
+) -> None:
+    from starlette.types import Receive, Scope, Send
+
+    from litellm.proxy.middleware.in_flight_requests_middleware import InFlightRequestsMiddleware
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("DIRECT_URL", raising=False)
+    monkeypatch.setenv("LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY", "true")
+    monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", "0")
+    started: Final = asyncio.Event()
+
+    async def stream(scope: Scope, receive: Receive, send: Send) -> None:
+        started.set()
+        try:
+            await asyncio.Future[None]()
+        finally:
+            await asyncio.sleep(0)
+            assert ps.shared_aiohttp_session is not None and not ps.shared_aiohttp_session.closed
+
+    async with proxy_startup_event(app=None):
+        app: Final = InFlightRequestsMiddleware(stream)
+        request: Final = asyncio.create_task(app({"type": "http"}, AsyncMock(), AsyncMock()))
+        await started.wait()
+        if pre_drained:
+            ps.GracefulShutdownManager.start_shutdown()
+            await ps.GracefulShutdownManager.wait_for_drain(exclude_self=True)
+        request.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await request
+
+
+@pytest.mark.asyncio
 async def test_proxy_shutdown_commits_spend_before_waiting_on_a_slow_logging_task_and_again_after_it() -> None:
     """A worker killed while shutdown waits on a slow logging task keeps the spend it had already counted,
     and a worker that finishes the wait also commits the spend that task adds."""
@@ -1114,6 +1152,64 @@ async def test_proxy_shutdown_commits_spend_before_waiting_on_a_slow_logging_tas
         ("spend counters", True),
         ("spend logs", True),
     ]
+
+
+@pytest.mark.asyncio
+async def test_proxy_shutdown_keeps_time_for_the_final_spend_flush_when_logging_cleanup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", "30")
+    drain_durations: Final[list[float]] = []  # mutable-ok: records elapsed time in the simulated shutdown
+    flush_budgets: Final[asyncio.Queue[float]] = asyncio.Queue()
+
+    def clock() -> float:
+        return 100.0 + sum(drain_durations)
+
+    async def drain_tasks(timeout: float) -> None:
+        drain_durations.append(timeout)
+        if len(drain_durations) == 2:
+            raise RuntimeError("Logging cleanup failed")
+
+    async def flush_spend() -> None:
+        flush_budgets.put_nowait(ps.GracefulShutdownManager.remaining(clock=clock))
+
+    async def flush_rust() -> None:
+        return None
+
+    ps.GracefulShutdownManager.reset()
+    ps.GracefulShutdownManager.start_shutdown(clock=clock)
+    try:
+        await ps._flush_spend_around_logging_drain_on_shutdown(  # pyright: ignore[reportPrivateUsage]  # lifecycle under test
+            flush_spend, flush_rust=flush_rust, worker=LoggingWorker(), clock=clock, drain_tasks=drain_tasks
+        )
+    finally:
+        ps.GracefulShutdownManager.reset()
+
+    assert flush_budgets.qsize() == 2
+    assert flush_budgets.get_nowait() == 30.0
+    assert flush_budgets.get_nowait() >= GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_proxy_shutdown_flushes_rust_callbacks_after_requests_exhaust_the_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", "30")
+    ps.GracefulShutdownManager.start_shutdown(clock=lambda: 0.0)
+    flushed: Final = asyncio.Event()
+
+    async def flush_rust() -> None:
+        await asyncio.sleep(0)
+        flushed.set()
+
+    async def flush_spend() -> None:
+        return None
+
+    await ps._flush_spend_around_logging_drain_on_shutdown(  # pyright: ignore[reportPrivateUsage]  # lifecycle under test
+        flush_spend, flush_rust=flush_rust, worker=LoggingWorker(), clock=lambda: 30.0
+    )
+
+    assert flushed.is_set()
 
 
 def test_otel_global_provider_published_after_callback_init():
