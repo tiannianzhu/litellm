@@ -1461,7 +1461,7 @@ def _forces(function_calling_config: JsonValue, name: JsonValue) -> bool:
 def _vertex_parameters(
     json_schema: Mapping[str, JsonValue], send_integer_enums: bool, merge_budget: AnyOfMergeBudget
 ) -> tuple[Mapping[str, JsonValue], AnyOfMergeBudget]:
-    stripped: Final = remove_strict_from_schema(remove_additional_properties(deepcopy(dict(json_schema))))
+    stripped: Final = remove_strict_from_schema(remove_additional_properties(dict(json_schema)))
     built, budget_left = build_vertex_schema_within(
         {**stripped}, merge_budget, send_integer_enums=send_integer_enums, pin_consts=False
     )

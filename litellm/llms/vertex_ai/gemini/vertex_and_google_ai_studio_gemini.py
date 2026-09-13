@@ -7,7 +7,6 @@ import threading
 import time
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import lru_cache, partial, reduce
 from itertools import chain, repeat
@@ -17,6 +16,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Optional, Proto
 import httpx
 from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
 from pydantic import JsonValue, TypeAdapter, ValidationError
+from pydantic_core import to_jsonable_python
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -1113,6 +1113,17 @@ class VertexAIBaseConfig:
         ]
 
 
+def _validated_function_definition(value: JsonValue) -> ChatCompletionToolParamFunctionChunk:
+    definition: Final = TypeAdapter(dict[str, JsonValue]).validate_python(value)
+    return TypeAdapter(ChatCompletionToolParamFunctionChunk).validate_python(
+        {
+            key: {"type": "object"} if key == "parameters" and item == "" else item
+            for key, item in definition.items()
+            if key != "parameters" or item is not None
+        }
+    )
+
+
 class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
     """
     Reference: https://cloud.google.com/vertex-ai/docs/generative-ai/chat/test-chat-prompts
@@ -1761,26 +1772,26 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         google_maps_retrieval_config: dict[str, object] | None = None
         computerUse: dict[str, object] | None = None
         # remove 'additionalProperties' from tools
-        schema_value: Final[JsonValue] = deepcopy(cast(JsonValue, value))  # cast-ok: tools are JSON request data
+        schema_value: Final[JsonValue] = TypeAdapter[JsonValue](JsonValue).validate_python(to_jsonable_python(value))
+        inlined_tools: Final = _with_namespace_members_inlined(schema_value, outside_declarations)
         parameters_json_schemas: Final = _parameters_json_schemas(
-            _with_namespace_members_inlined(schema_value, outside_declarations),
+            inlined_tools,
             allow_parameters_json_schema,
             _function_names_forced_by(tool_choice, [*_listed(schema_value), *_listed(outside_declarations)]),
             pin_consts,
         )
-        remove_additional_properties(schema_value)
-        # remove 'strict' from tools
-        remove_strict_from_schema(schema_value)
+        supported_schema: Final = remove_additional_properties(inlined_tools)
+        supported_tools: Final = TypeAdapter(list[dict[str, JsonValue]]).validate_python(
+            remove_strict_from_schema(supported_schema)
+        )
 
-        inlined_tools: Final = _with_namespace_members_inlined(schema_value, outside_declarations)
         merge_budget = AnyOfMergeBudget(  # rebind-ok: the request's tools share one merge budget
             may_copy_enums=may_copy_enums
         )
-        for index, parameters_json_schema in enumerate(parameters_json_schemas):
-            tool = cast(list[dict], inlined_tools)[index]  # cast-ok: a deep copy keeps the caller's tool shape
+        for tool, parameters_json_schema in zip(supported_tools, parameters_json_schemas, strict=True):
             openai_function_object: ChatCompletionToolParamFunctionChunk | None = None
             if "function" in tool:  # tools list
-                _openai_function_object = ChatCompletionToolParamFunctionChunk(**tool["function"])
+                _openai_function_object = _validated_function_definition(tool["function"])
 
                 if (
                     parameters_json_schema is None
@@ -1799,7 +1810,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 openai_function_object = _openai_function_object
 
             elif "name" in tool:  # functions list
-                openai_function_object = ChatCompletionToolParamFunctionChunk(**tool)
+                openai_function_object = _validated_function_definition(tool)
 
             if "type" in tool and tool["type"] == "computer_use":
                 computer_use_config = {k: v for k, v in tool.items() if k != "type"}
@@ -1860,10 +1871,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 )
                 _description = openai_function_object.get("description", None)
                 _parameters = openai_function_object.get("parameters", None)
-                if isinstance(_parameters, str) and len(_parameters) == 0:
-                    _parameters = {
-                        "type": "object",
-                    }
                 if _description is not None:
                     gtool_func_declaration["description"] = _description
                 if _parameters is not None and parameters_json_schema is None:
@@ -1968,18 +1975,15 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         allow_integer_enums: bool = True,
         pin_consts: bool = True,
     ):
-        new_value = deepcopy(value)
         # remove 'strict' from json schema (not supported by Gemini)
-        new_value = remove_strict_from_schema(new_value)
+        without_strict: Final = remove_strict_from_schema(value)
 
         # Automatically use responseJsonSchema for Gemini 2.0+ models
         # responseJsonSchema uses standard JSON Schema format and supports additionalProperties
         # For older models (Gemini 1.5), fall back to responseSchema (OpenAPI format)
         use_json_schema: Final = supports_response_json_schema(model, self._route)
 
-        if not use_json_schema:
-            # For responseSchema, remove 'additionalProperties' (not supported)
-            new_value = remove_additional_properties(new_value)
+        new_value: Final = without_strict if use_json_schema else remove_additional_properties(without_strict)
 
         # Handle response type
         if new_value.get("type") == "json_object":
