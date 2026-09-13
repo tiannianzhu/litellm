@@ -1246,7 +1246,7 @@ def _forces(function_calling_config: JsonValue, name: JsonValue) -> bool:
 
 
 def _vertex_parameters(json_schema: Mapping[str, JsonValue], send_integer_enums: bool) -> Mapping[str, JsonValue]:
-    stripped: Final = remove_strict_from_schema(remove_additional_properties(deepcopy(dict(json_schema))))
+    stripped: Final = remove_strict_from_schema(remove_additional_properties(dict(json_schema)))
     return _JSON_SCHEMA.validate_python(
         build_vertex_schema(stripped, send_integer_enums=send_integer_enums, pin_consts=False)
     )
