@@ -961,6 +961,31 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
         self.status_code = original_error.response.status_code
 
 
+class _HandlerOwnedStream(httpx.AsyncByteStream):
+    def __init__(
+        self,
+        stream: httpx.AsyncByteStream,
+        owner: "AsyncHTTPHandler",
+    ) -> None:
+        self._stream = stream
+        self._owner: AsyncHTTPHandler | None = owner
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        try:
+            async for chunk in self._stream:
+                yield chunk
+        finally:
+            await self.aclose()
+
+    async def aclose(self) -> None:
+        if self._owner is None:
+            return
+        try:
+            await self._stream.aclose()
+        finally:
+            self._owner = None
+
+
 class AsyncHTTPHandler:
     def __init__(
         self,
@@ -1062,7 +1087,30 @@ class AsyncHTTPHandler:
         default_headers: Final = get_default_headers()
         trust_env: Final = not (replaces_aiohttp and _aiohttp_env_proxies_disabled())
 
-        return httpx.AsyncClient(
+        owner_ref: Final = weakref.ref(self)
+
+        async def retain_stream_owner(response: httpx.Response) -> None:
+            owner: Final = owner_ref()
+            if owner is None or owner._client is not client_ref():
+                return
+            stream: Final = response.stream
+            if not response.is_closed and isinstance(stream, httpx.AsyncByteStream):
+                response.stream = _HandlerOwnedStream(stream, owner)  # rebind-ok: Wrap HTTPX body.
+
+        existing_hooks: Final[Mapping[str, list[Callable[..., object]]]] = (
+            event_hooks if event_hooks is not None else MappingProxyType({})
+        )
+        hooks: Final = MappingProxyType(
+            {
+                **existing_hooks,
+                "response": [
+                    retain_stream_owner,
+                    *existing_hooks.get("response", ()),
+                ],
+            }
+        )
+
+        client: Final = httpx.AsyncClient(
             transport=transport,
             mounts=AsyncHTTPHandler.create_httpx_proxy_mounts(
                 transport, verify=ssl_config, cert=cert, http2=use_http2, limits=limits
@@ -1070,7 +1118,7 @@ class AsyncHTTPHandler:
             if trust_env
             else None,
             limits=limits,
-            event_hooks=event_hooks,
+            event_hooks=hooks,
             timeout=timeout,
             verify=ssl_config,
             cert=cert,
@@ -1080,6 +1128,8 @@ class AsyncHTTPHandler:
             http2=use_http2,
             trust_env=trust_env,
         )
+        client_ref: Final = weakref.ref(client)
+        return client
 
     async def close(self):
         # Close the client when you're done with it
@@ -2356,7 +2406,8 @@ def get_async_httpx_client(
         if effective_keepalive_timeout != float(AIOHTTP_KEEPALIVE_TIMEOUT)
         else ""
     )
-    _cache_key_name: Final = "async_httpx_client" + _params_key_name + _keepalive_key_part + llm_provider
+    session_key: Final = f"_session_{id(shared_session)}" if shared_session is not None else ""
+    _cache_key_name: Final = "async_httpx_client" + _params_key_name + _keepalive_key_part + llm_provider + session_key
 
     # Lazily initialize the global in-memory client cache to avoid relying on
     # litellm globals being fully populated during import time.
