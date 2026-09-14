@@ -977,6 +977,31 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
         self.status_code = original_error.response.status_code
 
 
+class _HandlerOwnedStream(httpx.AsyncByteStream):
+    def __init__(
+        self,
+        stream: httpx.AsyncByteStream,
+        owner: "AsyncHTTPHandler",
+    ) -> None:
+        self._stream = stream
+        self._owner: AsyncHTTPHandler | None = owner
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        try:
+            async for chunk in self._stream:
+                yield chunk
+        finally:
+            await self.aclose()
+
+    async def aclose(self) -> None:
+        if self._owner is None:
+            return
+        try:
+            await self._stream.aclose()
+        finally:
+            self._owner = None
+
+
 class AsyncHTTPHandler:
     def __init__(
         self,
@@ -1063,11 +1088,10 @@ class AsyncHTTPHandler:
         ssl_verify: VerifyTypes | None = None,
         shared_session: Optional["ClientSession"] = None,
     ) -> httpx.AsyncClient:
-        hooks: Final = adropping_signature_rejected_connections(event_hooks)
         if self.transport is not None:
             return httpx.AsyncClient(
                 transport=self.transport,
-                event_hooks=hooks,
+                event_hooks=adropping_signature_rejected_connections(event_hooks),
                 timeout=timeout if timeout is not None else _DEFAULT_TIMEOUT,
                 headers=get_default_headers(),
                 cookies=blocked_cookie_jar(),
@@ -1103,7 +1127,28 @@ class AsyncHTTPHandler:
         default_headers: Final = get_default_headers()
         trust_env: Final = not (replaces_aiohttp and _aiohttp_env_proxies_disabled())
 
-        return httpx.AsyncClient(
+        owner_ref: Final = weakref.ref(self)
+
+        async def retain_stream_owner(response: httpx.Response) -> None:
+            owner: Final = owner_ref()
+            if owner is None or owner._client is not client_ref():
+                return
+            stream: Final = response.stream
+            if not response.is_closed and isinstance(stream, httpx.AsyncByteStream):
+                response.stream = _HandlerOwnedStream(stream, owner)  # rebind-ok: Wrap HTTPX body.
+
+        hooks: Final[HTTPEventHooks] = event_hooks if event_hooks is not None else MappingProxyType({})
+        stream_hooks: Final = MappingProxyType(
+            {
+                **hooks,
+                "response": [
+                    retain_stream_owner,
+                    *hooks.get("response", ()),
+                ],
+            }
+        )
+
+        client: Final = httpx.AsyncClient(
             transport=transport,
             mounts=AsyncHTTPHandler.create_httpx_proxy_mounts(
                 transport, verify=ssl_config, cert=cert, http2=use_http2, limits=limits
@@ -1111,7 +1156,7 @@ class AsyncHTTPHandler:
             if trust_env
             else None,
             limits=limits,
-            event_hooks=hooks,
+            event_hooks=adropping_signature_rejected_connections(stream_hooks),
             timeout=timeout,
             verify=ssl_config,
             cert=cert,
@@ -1121,6 +1166,8 @@ class AsyncHTTPHandler:
             http2=use_http2,
             trust_env=trust_env,
         )
+        client_ref: Final = weakref.ref(client)
+        return client
 
     async def close(self):
         # Close the client when you're done with it

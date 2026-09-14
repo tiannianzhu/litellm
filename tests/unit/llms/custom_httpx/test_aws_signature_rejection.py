@@ -212,7 +212,10 @@ async def test_a_signature_rejection_whose_body_arrives_after_its_headers_leaves
     assert endpoint.connections.qsize() == 2
 
 
-async def test_a_request_queued_for_the_only_connection_aws_rejected_a_signature_on_gets_a_fresh_connection() -> None:
+@pytest.mark.parametrize("inject_transport", [True, False])
+async def test_a_request_queued_for_the_only_connection_aws_rejected_a_signature_on_gets_a_fresh_connection(
+    inject_transport: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     body_released: Final = threading.Event()
     headers_arrived: Final = asyncio.Event()
 
@@ -223,8 +226,11 @@ async def test_a_request_queued_for_the_only_connection_aws_rejected_a_signature
     async def note_the_headers(_: httpx.Response) -> None:
         headers_arrived.set()
 
+    limits: Final = httpx.Limits(max_connections=1)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr("litellm.llms.custom_httpx.http_handler.DEFAULT_LIMITS", limits)
     handler: Final = AsyncHTTPHandler(
-        transport=httpx.AsyncHTTPTransport(limits=httpx.Limits(max_connections=1)),
+        transport=httpx.AsyncHTTPTransport(limits=limits) if inject_transport else None,
         event_hooks={"request": [release_the_body_once_a_retry_queues], "response": [note_the_headers]},
     )
     with _sagemaker_like_endpoint(_INVALID_SIGNATURE, body_released) as endpoint:
