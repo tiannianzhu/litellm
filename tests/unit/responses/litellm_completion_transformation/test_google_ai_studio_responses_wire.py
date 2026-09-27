@@ -727,6 +727,8 @@ async def test_a_turn_replaying_gemini_web_search_calls_sends_valid_gemini_conte
     assert all(content.parts for content in contents)
     assert tuple(content.role for content in contents) == ("user", "model", "user")
     assert [part.get("thoughtSignature") for part in contents[1].parts if "function_call" in part] == [_SHELL_SIGNATURE]
+    replay_text: Final = " ".join(str(part["text"]) for part in contents[1].parts if "text" in part)
+    assert all(query in replay_text for query in _SEARCHED_QUERIES)
 
 
 @pytest.mark.asyncio
