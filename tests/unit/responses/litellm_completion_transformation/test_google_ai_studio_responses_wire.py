@@ -727,6 +727,7 @@ async def test_a_turn_replaying_gemini_web_search_calls_sends_valid_gemini_conte
     assert all(content.parts for content in contents)
     assert tuple(content.role for content in contents) == ("user", "model", "user")
     assert [part.get("thoughtSignature") for part in contents[1].parts if "function_call" in part] == [_SHELL_SIGNATURE]
+    assert [part["text"] for part in contents[1].parts if "text" in part] == [_TEXT_PART["text"]]
 
 
 @pytest.mark.asyncio

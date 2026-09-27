@@ -37,6 +37,7 @@ from litellm._logging import verbose_logger
 from litellm.caching import InMemoryCache
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
+    LITELLM_WEB_SEARCH_TOOL_NAME,
     PREVIOUS_RESPONSE_IDS_METADATA_KEY,
     REDACTED_BY_LITELLM,
     REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER,
@@ -140,6 +141,7 @@ from litellm.types.llms.anthropic import (
 )
 from litellm.types.llms.base import CachedTokensDetails
 from litellm.types.llms.bedrock import S3MediaFileObjectFile, S3MediaImageUrlObject
+from litellm.types.llms.gemini import GEMINI_SEARCH_TOOL_ID_PREFIX
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantMessage,
@@ -190,6 +192,7 @@ from litellm.types.responses.main import (
     OutputToolSearchCall,
     OutputToolSearchOutput,
     build_web_search_call,
+    web_search_call_tool_id,
     with_requested_web_search_action,
 )
 from litellm.types.utils import (
@@ -422,6 +425,12 @@ _MediaT = TypeVar("_MediaT")
 _SlicedMediaT = TypeVar("_SlicedMediaT", bound=Mapping[str, object])
 _InputItemT = TypeVar("_InputItemT")
 _CACHED_CONTENT_ADAPTER: Final = TypeAdapter(ChatCompletionCachedContent)
+_ASSISTANT_MESSAGE_ADAPTER: Final = TypeAdapter(ChatCompletionAssistantMessage)
+_TOOL_MESSAGE_ADAPTER: Final = TypeAdapter(ChatCompletionToolMessage)
+_LEGACY_SEARCH_FRAGMENT: Final = re.compile(
+    r"(?m)^```[^\n]*\n[\s\S]*?^```[^\n]*(?:\n|$)|^~~~[^\n]*\n[\s\S]*?^~~~[^\n]*(?:\n|$)"
+    r"|^Hosted web search: (?P<search>\{[^\r\n]*\})(?=\r?$)"
+)
 _DICT_ITEMS_LIST_ADAPTER: Final = TypeAdapter(list[dict[object, object]])
 _TEXT_ADAPTER: Final = TypeAdapter(str)
 _RESPONSES_API_TOOL_CHOICE_ADAPTER: Final[TypeAdapter[ResponsesAPIResponseToolChoice]] = TypeAdapter(
@@ -974,6 +983,22 @@ def _without_superseded_hosted_searches(
     )
 
 
+def _is_proxy_search(input_item: Mapping[str, object]) -> bool:
+    fields: Final = as_str_mapping(input_item.get("provider_specific_fields"))
+    return (
+        input_item.get("type") == "web_search_call"
+        and fields is not None
+        and isinstance(fields.get("search_result"), str)
+    )
+
+
+def _is_native_search_replay(input_item: Mapping[str, object], native_search_context: bool) -> bool:
+    search_id: Final = input_item.get("id")
+    tool_id: Final = web_search_call_tool_id(search_id) if isinstance(search_id, str) else None
+    gemini_search: Final = tool_id is not None and tool_id.startswith(GEMINI_SEARCH_TOOL_ID_PREFIX)
+    return (native_search_context or gemini_search) and not _is_proxy_search(input_item)
+
+
 def _without_encrypted_content(input_item: Mapping[str, object]) -> Mapping[str, object]:
     return {key: value for key, value in input_item.items() if key != "encrypted_content"}
 
@@ -1355,7 +1380,9 @@ def _validated_cache_control(value: object) -> ChatCompletionCachedContent | Non
 def _without_keys(item: object, keys: frozenset[str]) -> object:
     if not isinstance(item, dict):
         return item
-    return {key: value for key, value in _STR_KEY_DICT_ADAPTER.validate_python(item).items() if key not in keys}
+    fields: Final = _STR_KEY_DICT_ADAPTER.validate_python(item)
+    dropped: Final = keys.difference(("provider_specific_fields",)) if _is_proxy_search(fields) else keys
+    return {key: value for key, value in fields.items() if key not in dropped}
 
 
 def _without_item_keys(input: str | ResponseInputParam, keys: frozenset[str]) -> str | ResponseInputParam:
@@ -2193,6 +2220,9 @@ class LiteLLMCompletionResponsesConfig:
         native_compaction: Final = _replays_compaction_block(
             bridge_input, context_management
         ) and provider_takes_compaction_blocks(model, custom_llm_provider)
+        native_search_context: Final = chat_config_builds_anthropic_request(
+            _resolved_chat_config(model, custom_llm_provider)
+        )
         caller_items: Final = dumped_input if caller_input is None else caller_input
         normalized_items: Final = (
             {id(source): target for source, target in zip(parts_of(dumped_input), parts_of(bridge_input), strict=True)}
@@ -2220,9 +2250,8 @@ class LiteLLMCompletionResponsesConfig:
             route_fills_empty_user_turns=partial(
                 target_fills_empty_user_turns, model, custom_llm_provider, _routed_base_model(request_kwargs)
             ),
-            keep_tool_references=chat_config_builds_anthropic_request(
-                _resolved_chat_config(model, custom_llm_provider)
-            ),
+            keep_tool_references=native_search_context,
+            native_search_context=native_search_context,
             request_has_remote_mcp=False if target_binds_thinking_blocks(model, custom_llm_provider) else None,
             target_writes_thinking_blocks_apart=target_writes_thinking_blocks_apart(model, custom_llm_provider),
         )
@@ -2240,13 +2269,14 @@ class LiteLLMCompletionResponsesConfig:
                         LiteLLMCompletionResponsesConfig._transform_responses_api_input_item_to_chat_completion_message,
                         replay_reasoning=True,
                         native_compaction=native_compaction,
+                        native_search_context=native_search_context,
                     ),
                 )
             )
             if names_non_string_fields
             and isinstance(numbered_input, list)
             and any(map(_carries_non_string_field, converted_messages))
-            and provider_builds_anthropic_request(model, custom_llm_provider)
+            and native_search_context
             else None
         )
         if malformed_field_error is not None:
@@ -2340,6 +2370,7 @@ class LiteLLMCompletionResponsesConfig:
         use_tool_call_cache: bool = True,
         request_has_remote_mcp: bool | None = None,
         target_writes_thinking_blocks_apart: bool = False,
+        native_search_context: bool = False,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -2433,6 +2464,7 @@ class LiteLLMCompletionResponsesConfig:
                 else request_has_remote_mcp
             ),
             target_writes_thinking_blocks_apart=target_writes_thinking_blocks_apart,
+            native_search_context=native_search_context,
         )
         try:
             converted: Final = (
@@ -2464,11 +2496,7 @@ class LiteLLMCompletionResponsesConfig:
         return messages
 
     @staticmethod
-    def _without_tool_search_uses_off_anthropic(
-        messages: Sequence[SessionMessage], route: CompletionRoute
-    ) -> tuple[SessionMessage, ...]:
-        if provider_builds_anthropic_request(route.model, route.custom_llm_provider):
-            return tuple(messages)
+    def _without_tool_search_uses(messages: Sequence[SessionMessage]) -> tuple[SessionMessage, ...]:
         search_call_ids: Final = tool_search_call_ids(messages)
         return tuple(
             kept
@@ -2516,6 +2544,7 @@ class LiteLLMCompletionResponsesConfig:
         route_fills_empty_user_turns: Final = partial(
             target_fills_empty_user_turns, model, provider, _routed_base_model(request_kwargs)
         )
+        native_search_context: Final = chat_config_builds_anthropic_request(_resolved_chat_config(model, provider))
         lookup: Final = session_lookup or partial(
             ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id,
             item_cache_control=keeps_item_marks,
@@ -2527,8 +2556,9 @@ class LiteLLMCompletionResponsesConfig:
                 if request_input is None or not target_refuses_blank_text(model, provider)
                 else empty_user_turn_replay_text(request_kwargs.get("user_continue_message"))
             ),
-            keep_tool_references=chat_config_builds_anthropic_request(_resolved_chat_config(model, provider)),
+            keep_tool_references=native_search_context,
             member_name=qualified_member_name if provider == "hosted_vllm" else chat_member_name,
+            native_search_context=native_search_context,
         )
         chat_completion_session: Final = (
             await lookup(previous_response_id)
@@ -2562,8 +2592,8 @@ class LiteLLMCompletionResponsesConfig:
             request_fields.get("context_management"),
         )
         replayed_messages: Final = (
-            LiteLLMCompletionResponsesConfig._without_tool_search_uses_off_anthropic(stored_messages, route)
-            if any(_holds_stored_tool_search(message) for message in stored_messages)
+            LiteLLMCompletionResponsesConfig._without_tool_search_uses(stored_messages)
+            if not native_search_context and any(_holds_stored_tool_search(message) for message in stored_messages)
             else stored_messages
         )
         instructions_end: Final = 1 if instructions else 0
@@ -2607,7 +2637,11 @@ class LiteLLMCompletionResponsesConfig:
             if keeps_item_marks
             else replayed_messages
         )
-        combined_messages = [*leading_system_messages, *session_messages, *marked_request_messages]
+        combined_messages = list(
+            LiteLLMCompletionResponsesConfig._normalize_legacy_search_messages(
+                [*leading_system_messages, *session_messages, *marked_request_messages], native_search_context
+            )
+        )
 
         combined_messages = list(
             with_unpaired_tool_outputs_as_user_turns(
@@ -2660,7 +2694,7 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def _transform_response_input_param_to_chat_completion_message(
-        input: str | ResponseInputParam,
+        input: str | Sequence[Mapping[str, object]],
         replay_reasoning: bool = False,
         native_compaction: bool = False,
         self_named_namespace_members: Container[str] = frozenset(),
@@ -2670,6 +2704,7 @@ class LiteLLMCompletionResponsesConfig:
         use_tool_call_cache: bool = True,
         request_has_remote_mcp: bool = False,
         target_writes_thinking_blocks_apart: bool = False,
+        native_search_context: bool = False,
     ) -> list[
         AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
     ]:
@@ -2703,11 +2738,14 @@ class LiteLLMCompletionResponsesConfig:
 
         if isinstance(input, str):
             messages.append(ChatCompletionUserMessage(role="user", content=input))
-        elif isinstance(input, list):
+        else:
             existing_tool_call_ids: Final[set[str]] = set()
             late_hosted_tool_results: Final = _late_hosted_tool_results_by_search_id(input)
-            input_items: Final = _without_superseded_hosted_searches(
+            replay_items: Final = _without_superseded_hosted_searches(
                 _without_paused_turn_thinking(input), late_hosted_tool_results
+            )
+            input_items: Final = tuple(
+                LiteLLMCompletionResponsesConfig._search_replay_input_items(replay_items, native_search_context)
             )
             turns: Final = tuple(accumulate(int(_starts_a_turn(item)) for item in input_items))
             turns_with_an_unreplayed_tool_step: Final = (
@@ -2734,6 +2772,7 @@ class LiteLLMCompletionResponsesConfig:
                         member_name=member_name,
                         keep_tool_references=keep_tool_references,
                         use_tool_call_cache=use_tool_call_cache,
+                        native_search_context=native_search_context,
                     )
                 )
 
@@ -2847,6 +2886,245 @@ class LiteLLMCompletionResponsesConfig:
         if not replay_reasoning:
             return messages
         return LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(messages)
+
+    @staticmethod
+    def _legacy_search_fragment(match: re.Match[str]) -> ResponseFunctionWebSearch | None:
+        payload: Final = match.group("search")
+        if payload is None:
+            return None
+        try:
+            search: Final = ResponseFunctionWebSearch.model_validate_json(payload, strict=True)
+        except ValidationError:
+            return None
+        return search if search.id else None
+
+    @staticmethod
+    def _legacy_search_content(content: object) -> tuple[object, tuple[Mapping[str, object], ...]]:
+        if isinstance(content, str):
+            fragments: Final = tuple(
+                (match, search)
+                for match in _LEGACY_SEARCH_FRAGMENT.finditer(content)
+                if (search := LiteLLMCompletionResponsesConfig._legacy_search_fragment(match)) is not None
+            )
+            cleaned: Final = "".join(
+                content[start:end]
+                for start, end in zip(
+                    (0, *(match.end() for match, _ in fragments)),
+                    (*(match.start() for match, _ in fragments), len(content)),
+                )
+            )
+            return cleaned, tuple(search.model_dump(exclude_none=True) for _, search in fragments)
+        if not isinstance(content, list):
+            return content, ()
+        blocks: Final = tuple(
+            LiteLLMCompletionResponsesConfig._legacy_search_block(block)
+            for block in _OBJECT_LIST_ADAPTER.validate_python(content)
+        )
+        return (
+            _OBJECT_LIST_ADAPTER.validate_python(tuple(block for block, _ in blocks if block is not None)),
+            tuple(chain.from_iterable(items for _, items in blocks)),
+        )
+
+    @staticmethod
+    def _legacy_search_block(block: object) -> tuple[object, tuple[Mapping[str, object], ...]]:
+        if not isinstance(block, Mapping):
+            return block, ()
+        fields: Final = _STR_KEY_DICT_ADAPTER.validate_python(block)
+        if fields.get("type") not in ("text", "output_text"):
+            return fields, ()
+        text: Final = fields.get("text")
+        cleaned, searches = LiteLLMCompletionResponsesConfig._legacy_search_content(text)
+        return (
+            _STR_KEY_DICT_ADAPTER.validate_python(MappingProxyType({**fields, "text": cleaned}))
+            if cleaned or not searches
+            else None
+        ), searches
+
+    @staticmethod
+    def _legacy_search_input_items(input_item: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+        if input_item.get("role") != "assistant":
+            yield input_item
+            return
+        cleaned, searches = LiteLLMCompletionResponsesConfig._legacy_search_content(input_item.get("content"))
+        if not searches:
+            yield input_item
+            return
+        if cleaned or input_item.get("tool_calls"):
+            yield MappingProxyType({**input_item, "content": cleaned or None})
+        for search in searches:
+            yield from LiteLLMCompletionResponsesConfig._hosted_search_input_items(search)
+
+    @staticmethod
+    def _is_assistant_replay_item(input_item: Mapping[str, object]) -> bool:
+        return input_item.get("role") == "assistant" or input_item.get("type") in (
+            "web_search_call",
+            "function_call",
+            "custom_tool_call",
+            "reasoning",
+        )
+
+    @staticmethod
+    def _hosted_search_input_items(
+        input_item: Mapping[str, object], native_search_context: bool = False
+    ) -> tuple[Mapping[str, object], ...]:
+        if is_gemini_web_search_call(input_item):
+            return ()
+        if input_item.get("type") != "web_search_call" or _is_native_search_replay(input_item, native_search_context):
+            return (input_item,)
+        if "action" not in input_item:
+            return (input_item,)
+        from litellm.integrations.websearch_interception.transformation import WebSearchTransformation
+
+        try:
+            assistant, results = WebSearchTransformation.hosted_search_to_chat_history(input_item)
+        except ValidationError as exc:
+            invalid_search: Final = _invalid_web_search_call(exc)
+            if invalid_search is None:
+                raise
+            raise invalid_search from exc
+        call: Final = _STR_KEY_DICT_ADAPTER.validate_python(next(iter(assistant.get("tool_calls") or ())))
+        function: Final = _STR_KEY_DICT_ADAPTER.validate_python(call["function"])
+        return (
+            MappingProxyType({"type": "function_call", "call_id": call["id"], **function}),
+            MappingProxyType(
+                {"type": "function_call_output", "call_id": results[0]["tool_call_id"], "output": results[0]["content"]}
+            ),
+        )
+
+    @staticmethod
+    def _web_search_input_to_messages(
+        input_item: Mapping[str, object],
+        native_search_context: bool,
+        late_hosted_tool_results: Mapping[str, Mapping[str, object]],
+    ) -> list[AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage]:
+        from litellm.integrations.websearch_interception.transformation import WebSearchTransformation
+
+        try:
+            if not _is_native_search_replay(input_item, native_search_context):
+                assistant, results = WebSearchTransformation.hosted_search_to_chat_history(input_item)
+                return [assistant, *results]
+            search: Final = ResponseFunctionWebSearch.model_validate(input_item)
+        except ValidationError as exc:
+            invalid_search: Final = _invalid_web_search_call(exc)
+            if invalid_search is not None:
+                raise invalid_search from exc
+            replay: Final = ResponseFunctionWebSearch.model_construct(None, **input_item)
+            return [
+                GenericChatCompletionMessage(
+                    role="assistant",
+                    content=_HOSTED_WEB_SEARCH_TEXT_PREFIX + replay.model_dump_json(exclude_none=True),
+                )
+            ]
+        hosted_search_text: Final = _HOSTED_WEB_SEARCH_TEXT_PREFIX + search.model_dump_json(exclude_none=True)
+        pending_server_tool_call: Final = _pending_claude_server_tool_call(search)
+        late_result: Final = late_hosted_tool_results.get(search.id)
+        if pending_server_tool_call is None and late_result is not None:
+            return [
+                ChatCompletionResponseMessage(
+                    role="assistant",
+                    content=hosted_search_text,
+                    provider_specific_fields={"web_search_results": [late_result]},
+                )
+            ]
+        if pending_server_tool_call is None:
+            return [GenericChatCompletionMessage(role="assistant", content=hosted_search_text)]
+        return [
+            ChatCompletionResponseMessage(
+                role="assistant",
+                content=hosted_search_text,
+                provider_specific_fields={"server_tool_calls": [pending_server_tool_call]},
+            )
+        ]
+
+    @staticmethod
+    def _search_replay_group(
+        group: Iterable[Mapping[str, object]], is_assistant: bool, native_search_context: bool
+    ) -> Iterator[Mapping[str, object]]:
+        if not is_assistant:
+            yield from group
+            return
+        expanded: Final = chain.from_iterable(
+            LiteLLMCompletionResponsesConfig._legacy_search_input_items(input_item) for input_item in group
+        )
+        items: Final = tuple(
+            chain.from_iterable(
+                LiteLLMCompletionResponsesConfig._hosted_search_input_items(input_item, native_search_context)
+                for input_item in expanded
+            )
+        )
+        yield from (item for item in items if item.get("type") != "function_call_output")
+        yield from (item for item in items if item.get("type") == "function_call_output")
+
+    @staticmethod
+    def _search_replay_input_items(
+        input_items: Sequence[Mapping[str, object]], native_search_context: bool = False
+    ) -> Iterator[Mapping[str, object]]:
+        for is_assistant, group in groupby(input_items, key=LiteLLMCompletionResponsesConfig._is_assistant_replay_item):
+            yield from LiteLLMCompletionResponsesConfig._search_replay_group(group, is_assistant, native_search_context)
+
+    @staticmethod
+    def _normalize_legacy_search_messages(
+        messages: Sequence[
+            AllMessageValues
+            | GenericChatCompletionMessage
+            | ChatCompletionMessageToolCall
+            | ChatCompletionResponseMessage
+            | Message
+        ],
+        native_search_context: bool = False,
+    ) -> Iterator[
+        AllMessageValues
+        | GenericChatCompletionMessage
+        | ChatCompletionMessageToolCall
+        | ChatCompletionResponseMessage
+        | Message
+    ]:
+        for message in messages:
+            yield from (
+                (message,)
+                if native_search_context
+                else LiteLLMCompletionResponsesConfig.normalize_legacy_search_message(message)
+            )
+
+    @staticmethod
+    def normalize_legacy_search_message(
+        message: AllMessageValues
+        | GenericChatCompletionMessage
+        | ChatCompletionMessageToolCall
+        | ChatCompletionResponseMessage
+        | Message,
+    ) -> Iterator[
+        AllMessageValues
+        | GenericChatCompletionMessage
+        | ChatCompletionMessageToolCall
+        | ChatCompletionResponseMessage
+        | Message
+    ]:
+        fields: Final = _STR_KEY_DICT_ADAPTER.validate_python(
+            message.model_dump(exclude_none=True) if isinstance(message, Message) else message
+        )
+        if (
+            fields.get("role") != "assistant"
+            or not LiteLLMCompletionResponsesConfig._legacy_search_content(fields.get("content"))[1]
+        ):
+            yield message
+            return
+        assistant, *results = (
+            LiteLLMCompletionResponsesConfig._transform_response_input_param_to_chat_completion_message(
+                input=(fields,), replay_reasoning=True
+            )
+        )
+        defaults: Final = _STR_KEY_DICT_ADAPTER.validate_python(Message(role="assistant", content=None).model_dump())
+        yield Message.model_validate(
+            MappingProxyType(
+                {
+                    **defaults,
+                    **fields,
+                    **_STR_KEY_DICT_ADAPTER.validate_python(assistant),
+                }
+            )
+        )
+        yield from results
 
     @staticmethod
     def _reasoning_only_assistant_message(
@@ -2973,6 +3251,10 @@ class LiteLLMCompletionResponsesConfig:
             return (
                 bool(call_ids)
                 and not any(call_id.startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX) for call_id in call_ids)
+                and not any(
+                    message_field(message_field(call, "function"), "name") == LITELLM_WEB_SEARCH_TOOL_NAME
+                    for call in parts_of(_tool_calls(msg))
+                )
                 and _has_only_plain_text(msg)
             )
 
@@ -3183,8 +3465,7 @@ class LiteLLMCompletionResponsesConfig:
         ],
         hosted_search: bool = False,
     ) -> ChatCompletionAssistantMessage | None:
-        """Keep replayed search context on the assistant turn so client tool results
-        still immediately follow the assistant that requested them."""
+        """Keep assistant text with its tool calls before the corresponding results."""
         if not messages or len(chat_completion_messages) != 1:
             return None
         if not isinstance(messages[-1], dict):
@@ -3532,6 +3813,7 @@ class LiteLLMCompletionResponsesConfig:
         keep_tool_references: bool = False,
         use_tool_call_cache: bool = True,
         late_hosted_tool_results: Mapping[str, Mapping[str, object]] = MappingProxyType({}),
+        native_search_context: bool = False,
     ) -> list[AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage]:
         """
         Transform a Responses API input item into a Chat Completion message
@@ -3551,39 +3833,9 @@ class LiteLLMCompletionResponsesConfig:
         if input_item.get("type") == "web_search_call":
             if is_gemini_web_search_call(input_item):
                 return []
-            try:
-                search: Final = ResponseFunctionWebSearch.model_validate(input_item)
-            except ValidationError as exc:
-                invalid_search: Final = _invalid_web_search_call(exc)
-                if invalid_search is not None:
-                    raise invalid_search from exc
-                replay: Final = ResponseFunctionWebSearch.model_construct(None, **input_item)
-                return [
-                    GenericChatCompletionMessage(
-                        role="assistant",
-                        content=_HOSTED_WEB_SEARCH_TEXT_PREFIX + replay.model_dump_json(exclude_none=True),
-                    )
-                ]
-            hosted_search_text: Final = _HOSTED_WEB_SEARCH_TEXT_PREFIX + search.model_dump_json(exclude_none=True)
-            pending_server_tool_call: Final = _pending_claude_server_tool_call(search)
-            late_result: Final = late_hosted_tool_results.get(search.id)
-            if pending_server_tool_call is None and late_result is not None:
-                return [
-                    ChatCompletionResponseMessage(
-                        role="assistant",
-                        content=hosted_search_text,
-                        provider_specific_fields={"web_search_results": [late_result]},
-                    )
-                ]
-            if pending_server_tool_call is None:
-                return [GenericChatCompletionMessage(role="assistant", content=hosted_search_text)]
-            return [
-                ChatCompletionResponseMessage(
-                    role="assistant",
-                    content=hosted_search_text,
-                    provider_specific_fields={"server_tool_calls": [pending_server_tool_call]},
-                )
-            ]
+            return LiteLLMCompletionResponsesConfig._web_search_input_to_messages(
+                input_item, native_search_context, late_hosted_tool_results
+            )
         if LiteLLMCompletionResponsesConfig._is_input_item_tool_call_output(input_item):
             # handle executed tool call results
             return (
@@ -3654,6 +3906,21 @@ class LiteLLMCompletionResponsesConfig:
             ]
         else:
             content: Final[object] = input_item.get("content")
+            if input_item.get("role") == "tool" and input_item.get("tool_call_id"):
+                return [_TOOL_MESSAGE_ADAPTER.validate_python(input_item)]
+            if input_item.get("role") == "assistant" and input_item.get("tool_calls"):
+                return [
+                    _ASSISTANT_MESSAGE_ADAPTER.validate_python(
+                        {
+                            **input_item,
+                            "content": LiteLLMCompletionResponsesConfig._transform_responses_api_content_to_chat_completion_content(
+                                content
+                            )
+                            if content is not None
+                            else None,
+                        }
+                    )
+                ]
             # Handle None content: Responses API allows None content, but GenericChatCompletionMessage requires content
             # Since guardrails skip None content anyway, we return empty list to exclude it from structured messages
             if content is None:

@@ -910,6 +910,7 @@ class ResponsesSessionHandler:
         keep_tool_references: bool = False,
         *,
         member_name: Callable[[str, str], str] = chat_member_name,
+        native_search_context: bool = False,
     ) -> ChatCompletionSession:
         """
         Return the chat completion message history for a previous response id
@@ -958,6 +959,7 @@ class ResponsesSessionHandler:
             keep_tool_references,
             custom_tool_names=custom_names_by_turn[start.index : replayed_turns],
             member_name=member_name,
+            native_search_context=native_search_context,
         )
         history_before_replay: Final = ResponsesSessionHandler._history_of_turns(
             all_spend_logs[: start.index],
@@ -969,6 +971,7 @@ class ResponsesSessionHandler:
             keep_tool_references,
             custom_tool_names=custom_names_by_turn[: start.index],
             member_name=member_name,
+            native_search_context=native_search_context,
         )
         chat_completion_message_history: Final = (
             list(with_stored_calls_the_input_answers(replayed_history, history_before_replay))
@@ -1091,6 +1094,7 @@ class ResponsesSessionHandler:
         *,
         custom_tool_names: Sequence[frozenset[str]],
         member_name: Callable[[str, str], str],
+        native_search_context: bool,
     ) -> list["SessionMessage"]:
         return reduce(
             lambda history, turn: ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
@@ -1104,6 +1108,7 @@ class ResponsesSessionHandler:
                 keep_tool_references=keep_tool_references,
                 custom_tool_names=turn[3],
                 member_name=member_name,
+                native_search_context=native_search_context,
             ),
             zip(spend_logs, proxy_server_requests, sent_tool_names, custom_tool_names, strict=True),
             [],
@@ -1128,6 +1133,7 @@ class ResponsesSessionHandler:
         tool_names: SentToolNames = _NO_TOOL_NAMES,
         custom_tool_names: frozenset[str] | None = None,
         member_name: Callable[[str, str], str] = chat_member_name,
+        native_search_context: bool = False,
     ):
         """
         Extend the chat completion message history with the spend log payload
@@ -1165,8 +1171,9 @@ class ResponsesSessionHandler:
             _custom_tool_names_declared_in(proxy_server_request_dict)
             if custom_tool_names is None
             else custom_tool_names,
-            member_name,
-            _may_hold_an_unreplayed_remote_mcp_step(spend_log, proxy_server_request_dict),
+            member_name=member_name,
+            native_search_context=native_search_context,
+            request_has_remote_mcp=_may_hold_an_unreplayed_remote_mcp_step(spend_log, proxy_server_request_dict),
         )
         if response_input_param is not None:
             stored_input: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
@@ -1181,6 +1188,7 @@ class ResponsesSessionHandler:
                 keep_tool_references=keep_tool_references,
                 request_has_remote_mcp=_may_hold_an_unreplayed_remote_mcp_step(spend_log, proxy_server_request_dict),
                 member_name=member_name,
+                native_search_context=native_search_context,
             )
             input_before_blank_tail: Final = without_blank_user_tail(stored_input)
             inference_continues_the_blank_tail: Final = empty_user_turn_text == "" and len(
@@ -1211,7 +1219,9 @@ class ResponsesSessionHandler:
         item_cache_control: bool,
         tool_call_provider_fields: bool,
         custom_tool_names: frozenset[str],
+        *,
         member_name: Callable[[str, str], str],
+        native_search_context: bool,
         request_has_remote_mcp: bool = False,
     ) -> Sequence[
         AllMessageValues
@@ -1236,6 +1246,7 @@ class ResponsesSessionHandler:
                 tool_names=tool_names,
                 request_has_remote_mcp=request_has_remote_mcp,
                 member_name=member_name,
+                native_search_context=native_search_context,
             )
         if not isinstance(stored_response, dict) or not stored_response:
             return ()
@@ -1249,7 +1260,16 @@ class ResponsesSessionHandler:
         for message in chat_completion_messages:
             _normalize_redacted_tool_call_arguments(message, custom_tool_names)
         stored: Final = tuple(map(_without_unplaceable_thinking, chat_completion_messages))
-        return tuple(map(_with_only_the_newest_thinking_block, stored)) if request_has_remote_mcp else stored
+        replay_messages: Final = (
+            tuple(map(_with_only_the_newest_thinking_block, stored)) if request_has_remote_mcp else stored
+        )
+        if not native_search_context:
+            return replay_messages
+        return tuple(
+            chain.from_iterable(
+                LiteLLMCompletionResponsesConfig.normalize_legacy_search_message(message) for message in replay_messages
+            )
+        )
 
     @staticmethod
     async def get_proxy_server_request_from_spend_log(
