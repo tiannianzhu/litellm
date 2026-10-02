@@ -3217,6 +3217,7 @@ class ResponsesWebSocketStreaming:
     ) -> None:
         guarded: Final = await self._guard_frame(message)
         if guarded is None:
+            await _refund_frame_quota(quota_refunds)
             return
         admitted: Final = await self._admit_or_reject_turn(guarded, message, turn_admission, quota_refunds)
         if admitted is None:
@@ -3773,6 +3774,7 @@ class ManagedResponsesWebSocketHandler:
         first_message: str | None = None,
         quota_callbacks: Sequence[ProjectQuotaCallback] | None = None,
         turn_admission: ResponsesWsTurnAdmission | None = None,
+        request_defaults: ResponsesWebSocketRequestDefaults | None = None,
         frame_guard: ResponsesWsFrameGuard | None = None,
         guardrail_callbacks: Sequence[PresidioGuardrailCallback] | None = None,
         on_unfinished_turn: Callable[[], None] | None = None,
@@ -3802,6 +3804,7 @@ class ManagedResponsesWebSocketHandler:
         self.turn_admission: ResponsesWsTurnAdmission | None = turn_admission
         self.token_limits: ResponsesWsTokenLimits | None = token_limits
         self._served_histories: Mapping[str, ResponsesWsTurnHistory] = MappingProxyType({})
+        self.request_defaults = request_defaults
         self._failure: Exception | None = None
         # Carry through safe pass-through kwargs (e.g. extra_headers)
         self.extra_kwargs: dict[str, object] = {k: v for k, v in kwargs.items() if k not in _MANAGED_WS_SKIP_KWARGS}
@@ -4283,8 +4286,12 @@ class ManagedResponsesWebSocketHandler:
             return
         guarded: Final = await self._guard_frame(raw_message)
         if guarded is None:
+            await _refund_frame_quota(quota_refunds)
             return
-        call_kwargs: Final = self._build_base_call_kwargs(_load_json_object(guarded.frame))
+        frame_kwargs: Final = self._build_base_call_kwargs(_load_json_object(guarded.frame))
+        call_kwargs: Final = (
+            self.request_defaults.merged_into(frame_kwargs) if self.request_defaults is not None else frame_kwargs
+        )
         call_kwargs["stream"] = True
 
         # A frame that repeats the connection's public alias (model_group) must
@@ -4312,9 +4319,17 @@ class ManagedResponsesWebSocketHandler:
                 call_kwargs.get("litellm_metadata"), guarded.guardrail_information
             )
         self._update_proxy_request(call_kwargs, requested_model or self.model_group or model)
-        call_kwargs.update(self.extra_kwargs)
+        call_kwargs.update(
+            {key: value for key, value in self.extra_kwargs.items() if key not in _RESPONSE_CREATE_PARAMS}
+            if self.request_defaults is not None
+            else self.extra_kwargs
+        )
         verdict: Final = await _admit_frame_turn(
-            turn_admission, self.token_limits, self._served_histories, raw_message, self.deployment_request_params
+            turn_admission,
+            self.token_limits,
+            self._served_histories,
+            raw_message,
+            self.request_defaults or self.deployment_request_params,
         )
         if isinstance(verdict, _RefusedTurn):
             if self._failure is None:
