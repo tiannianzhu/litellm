@@ -62,7 +62,7 @@ from litellm.types.llms.openai import (
     ResponsesAPIResponse,
 )
 from litellm.types.llms.xai import RealtimeMeteredUsage
-from litellm.types.rerank import RerankResponse
+from litellm.types.rerank import RerankResponse, RerankResponseMeta
 from litellm.types.utils import (
     CacheCreationTokenDetails,
     CallTypes,
@@ -2792,6 +2792,41 @@ def test_tiered_pricing_only_deployment_completion_cost_is_nonzero():
     assert cost > 0
 
 
+@pytest.mark.parametrize(
+    "meta,expected",
+    (
+        (
+            RerankResponseMeta(
+                tokens={"input_tokens": 7, "output_tokens": 3}, billed_units={"total_tokens": 101, "search_units": 2}
+            ),
+            (7, 3, 101),
+        ),
+        (RerankResponseMeta(billed_units={"total_tokens": 37}), (37, 0, 37)),
+        (RerankResponseMeta(tokens={"input_tokens": 0}, billed_units={"total_tokens": 101}), (0, 0, 101)),
+        (RerankResponseMeta(tokens={"output_tokens": 3}, billed_units={"total_tokens": 12}), (9, 3, 12)),
+        (RerankResponseMeta(billed_units={"input_tokens": 7, "output_tokens": 3}), (7, 3, 10)),
+        (
+            RerankResponseMeta(tokens={"input_tokens": 7, "output_tokens": 3}, billed_units={"total_tokens": 0}),
+            (7, 3, 0),
+        ),
+        (RerankResponseMeta(billed_units={"search_units": 3}), None),
+    ),
+)
+def test_get_usage_object_uses_rerank_token_counts_without_treating_search_units_as_tokens(
+    meta: RerankResponseMeta, expected: tuple[int, int, int] | None
+) -> None:
+    from litellm.cost_calculator import get_usage_object
+
+    response: Final = RerankResponse(results=[], meta=meta)
+    usage: Final = get_usage_object(response)
+
+    if expected is None:
+        assert usage is None
+        return
+    assert usage is not None
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == expected
+
+
 def test_per_query_priced_rerank_deployment_completion_cost_is_nonzero():
     """A rerank deployment priced only via ``input_cost_per_query`` must resolve
     cost against its ``router_model_id`` entry: the shared backend alias has
@@ -3234,12 +3269,13 @@ def _priced_test_reranker(_local_model_cost_map: None, monkeypatch: pytest.Monke
         ({"input_cost_per_query": 0.002}, 0.002),
         ({"input_cost_per_query": 0.002, "input_cost_per_token": None}, 0.002),
         ({"input_cost_per_token": 0.00005}, 42 * 0.00005),
-        ({"input_cost_per_query": 0.002, "input_cost_per_token": 0.00005}, 42 * 0.00005),
+        ({"input_cost_per_query": 0.002, "input_cost_per_token": 0.00005}, 0.002),
+        ({"input_cost_per_query": 0.0, "input_cost_per_token": 0.00005}, 0.0),
         ({"input_cost_per_query": 0.002, "input_cost_per_token": 0.0}, 0.002),
         ({"input_cost_per_query": 0.0, "input_cost_per_token": 0.0}, 0.0),
     ],
 )
-def test_hosted_vllm_rerank_cost_preserves_configured_pricing_mode(
+def test_hosted_vllm_rerank_cost_prefers_configured_query_price(
     pricing: dict[str, float | None], expected: float
 ) -> None:
     model: Final = "hosted_vllm/test-rerank-pricing-mode"

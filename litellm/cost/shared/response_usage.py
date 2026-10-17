@@ -27,7 +27,7 @@ from litellm.types.decisions import (
 from litellm.types.extraction import ExtractionResponse, ExtractionUsage
 from litellm.types.interactions import InteractionsAPIResponse
 from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponseAPIUsage
-from litellm.types.rerank import RerankResponse
+from litellm.types.rerank import RerankResponse, get_rerank_usage
 from litellm.types.utils import (
     CacheCreationTokenDetails,
     CallTypesLiteral,
@@ -152,6 +152,12 @@ def _no_usage(_key: str, /) -> None:
 def get_usage_object(
     completion_response: object,
 ) -> Usage | None:
+    if isinstance(completion_response, RerankResponse):
+        rerank_usage: Final = get_rerank_usage(
+            {"results": completion_response.results, "meta": completion_response.meta}
+        )
+        return Usage(**rerank_usage) if rerank_usage is not None else None
+
     usage_obj: Final[object] = (
         completion_response.get("usage")
         if isinstance(completion_response, dict)
