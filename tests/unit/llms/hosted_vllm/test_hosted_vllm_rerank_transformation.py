@@ -20,6 +20,7 @@ from litellm.types.rerank import (
     RerankResponseResult,
     RerankTokens,
 )
+from litellm.types.utils import ModelInfo
 
 
 class TestHostedVLLMRerankTransform:
@@ -148,10 +149,12 @@ class TestHostedVLLMRerankTransform:
         assert prompt_cost == pytest.approx(price_per_query)
         assert completion_cost == 0.0
 
-    @pytest.mark.parametrize("total_tokens", [42, 1000])
-    @pytest.mark.parametrize("price_per_query", [None, 0.002])
-    def test_transformed_response_uses_token_price_when_configured(
-        self, total_tokens: int, price_per_query: float | None
+    @pytest.mark.parametrize(
+        ("total_tokens", "price_per_query", "expected_cost"),
+        ((42, None, 0.0021), (1000, None, 0.05), (42, 0.002, 0.002), (1000, 0.002, 0.002)),
+    )
+    def test_transformed_response_uses_query_price_when_both_rates_are_configured(
+        self, total_tokens: int, price_per_query: float | None, expected_cost: float
     ) -> None:
         price_per_token: Final = 0.00005
         response: Final = self.config._transform_response(
@@ -164,7 +167,7 @@ class TestHostedVLLMRerankTransform:
             model_info={"input_cost_per_token": price_per_token, "input_cost_per_query": price_per_query},
         )
 
-        assert prompt_cost == pytest.approx(price_per_token * total_tokens)
+        assert prompt_cost == pytest.approx(expected_cost)
         assert completion_cost == 0.0
 
     @pytest.mark.parametrize("price_per_token", [None, 0.0])
@@ -400,3 +403,20 @@ class TestHostedVLLMRerankTruncationParams:
         assert mock_post.call_args.kwargs["url"] == "http://vllm.local:8000/rerank"
         assert sent_body["truncate_prompt_tokens"] == 512
         assert sent_body["truncation_side"] == "left"
+
+
+@pytest.mark.parametrize("rate", (0.0, 0.001, None))
+def test_rerank_cost_uses_reported_input_tokens_and_preserves_query_fallback(rate: float | None) -> None:
+    query_rate: Final = 0.02
+    total_tokens: Final = 75
+    search_units: Final = 2
+    info: Final[ModelInfo] = (
+        {"input_cost_per_token": rate}
+        if rate is not None
+        else {"input_cost_per_token": 0.0, "input_cost_per_query": query_rate}
+    )
+    billed: Final = RerankBilledUnits(total_tokens=total_tokens, search_units=search_units)
+    expected: Final = rate * total_tokens if rate is not None else query_rate * search_units
+    assert HostedVLLMRerankConfig().calculate_rerank_cost(
+        model="fixture-reranker", custom_llm_provider="hosted_vllm", billed_units=billed, model_info=info
+    ) == pytest.approx((expected, 0.0))
