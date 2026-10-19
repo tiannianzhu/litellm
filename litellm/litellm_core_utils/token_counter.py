@@ -871,7 +871,7 @@ def _is_voyage_embedding_model(model: str) -> bool:
 def _data_uri_media_scope(
     model: str, media: Sequence[Mapping[str, object]], input_type: str | None, media_only_in_content: bool
 ) -> _DataUriMediaScope | None:
-    from litellm.utils import supports_embedding_image_input
+    from litellm.utils import supports_embedding_image_input, supports_factory
 
     resolved: Final = _embedding_provider(model)
     if resolved is None:
@@ -881,6 +881,10 @@ def _data_uri_media_scope(
         return None
     if provider == "bedrock":
         return _bedrock_data_uri_media_scope(resolved_model, media, input_type)
+    if provider in ("gemini", "vertex_ai") and supports_factory(
+        model, custom_llm_provider=provider, key="supports_multimodal"
+    ):
+        return "per_item"
     if not supports_embedding_image_input(model):
         return None
     if provider == "cohere":
