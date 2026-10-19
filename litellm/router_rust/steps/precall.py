@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 
 from litellm._logging import verbose_router_logger
 from litellm.constants import PDF_DATA_URL_PREFIX
-from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping
+from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_object_list, as_str_mapping
 from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models, deployment_pricing_models
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
@@ -502,6 +502,17 @@ class PreCallFacts:
     def _input_is_a_list(self) -> bool:
         return self._messages is None and _is_list(self._input)
 
+    def _could_be_embedding_token_ids(self) -> bool:
+        input_value: Final = as_object_list(self._input)
+        if self._messages is not None or not input_value:
+            return False
+        first: Final = input_value[0]
+        return _is_token_id(first) or _is_list(first)
+
+    def _literal_embedding_count(self) -> int | None:
+        batch: Final = _embedding_batch(self._input)
+        return _token_id_count(self._host, batch.longest) if isinstance(batch, _TokenIdBatch) else None
+
     def _count_embedding_text(self, text: str, openai_model: str | None, counter: Callable[..., int]) -> int:
         text_input: Final = _text_input(text, self._candidate_records())
         if not isinstance(text_input, str):
@@ -526,12 +537,8 @@ class PreCallFacts:
             text_input: Final = _text_input(self._input, self._candidate_records())
             match _embedding_batch(text_input):
                 case _TextBatch(texts):
-                    return (
-                        0
-                        if openai_model is None
-                        else _longest_text_tokens(
-                            _embedding_text_counter(self._host, openai_model, counter), texts, self._fits_within()
-                        )
+                    return _longest_text_tokens(
+                        _embedding_text_counter(self._host, openai_model, counter), texts, self._fits_within()
                     )
                 case _:
                     return _input_tokens(self._host, counter, text_input, self._request, self._fits_within())
@@ -565,8 +572,6 @@ class PreCallFacts:
             )
             match _embedding_batch(text_input):
                 case _TextBatch(texts):
-                    if openai_model is None:
-                        return 0
                     fits_within: Final = self._fits_within()
                     count_slice: Final = offload_token_count(_longest_text_tokens)
                     exact_counter: Final = _embedding_text_counter(self._host, openai_model, counter)
@@ -646,6 +651,9 @@ class PreCallFacts:
 
     def _counts(self) -> Mapping[str, _DeploymentCount]:
         models: Final = self._openai_models()
+        literal_count: Final = self._literal_embedding_count() if self._could_be_embedding_token_ids() else None
+        if literal_count is not None:
+            return {id: _DeploymentCount(literal_count, estimated=False) for id in models}
         keys: Final = _token_count_keys(models)
         counted: Final = {key: self._count(model) for key, model in _model_by_key(models, keys).items()}
         counts: Final = _deployment_counts(keys, counted, self._estimated(models))
@@ -656,6 +664,11 @@ class PreCallFacts:
 
     async def _counts_async(self) -> Mapping[str, _DeploymentCount]:
         models: Final = self._openai_models()
+        literal_count: Final = (
+            await offload_token_count(self._literal_embedding_count)() if self._could_be_embedding_token_ids() else None
+        )
+        if literal_count is not None:
+            return {id: _DeploymentCount(literal_count, estimated=False) for id in models}
         keys: Final = _token_count_keys(models)
         counted: Final = {key: await self._count_async(model) for key, model in _model_by_key(models, keys).items()}
         counts: Final = _deployment_counts(keys, counted, self._estimated(models))
