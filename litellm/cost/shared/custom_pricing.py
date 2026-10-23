@@ -16,8 +16,8 @@ def cost_per_token_custom_pricing_helper(
     """Internal helper function for calculating cost, if custom pricing given.
 
     prompt_tokens is assumed to include both cached_tokens and cache_creation_tokens
-    (OpenAI-compatible convention). Anthropic-style usage where prompt_tokens excludes
-    cache tokens is handled at the caller (cost_per_token) before invoking this helper.
+    (OpenAI-compatible convention). Raw cache arguments without a usage object are
+    normalized by cost_per_token before invoking this helper.
     """
     if custom_cost_per_token is None and custom_cost_per_second is None:
         return None
