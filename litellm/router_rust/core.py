@@ -5715,6 +5715,13 @@ class _Driver:
         if level == self._base_level and self._first_base_attempt_error is None:
             self._first_base_attempt_error = error
         retry: Final = step.get("retry")
+        logged: Final = logged_call(
+            call.host_op if call is not None else self._plan.host_op,
+            served or self._request,  # pyright: ignore[reportUnknownArgumentType]  # see above
+            self._attempt_started,
+        )
+        model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
+        exits: Final = self._core.failure_exits(error, logged, model_info.get("id"), served)  # pyright: ignore[reportUnknownArgumentType]  # see above
         if isinstance(retry, int) and retry > 0:
             self._chain_to_hop_first(error, level)
             if isinstance(error, Exception) and is_guardrail_intervention(error):
@@ -5723,13 +5730,6 @@ class _Driver:
         attempted_on: Final = step.get("deployment_id")
         if isinstance(attempted_on, str):
             self._attempt_errors[(level, attempted_on)] = error
-        logged: Final = logged_call(
-            call.host_op if call is not None else self._plan.host_op,
-            served or self._request,  # pyright: ignore[reportUnknownArgumentType]  # see above
-            self._attempt_started,
-        )
-        model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
-        exits: Final = self._core.failure_exits(error, logged, model_info.get("id"), served)  # pyright: ignore[reportUnknownArgumentType]  # see above
         # A call under an api_key or api_base the request supplied ran as a request-scoped deployment
         # (`_handle_clientside_credential`): its failure is never the shared deployment's.
         ran_as: Final = (as_str_mapping(as_str_mapping(served).get("model_info") if served else None) or {}).get("id")  # pyright: ignore[reportUnknownArgumentType]  # see above
