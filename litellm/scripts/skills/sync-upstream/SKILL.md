@@ -13,7 +13,7 @@ Follow repository instructions and pull the current branch. Fetch upstream once 
 
 Set `umask 077` only inside a subshell that creates or writes private temporary records. Run rebase, conflict continuations, autosquash, and stash restoration with the checkout's normal `umask` in the parent shell
 
-Preserve user changes with a named stash when necessary and track its restoration. Record only existence and hashes for ignored runtime inputs, including `.env`, `model_prices.local.json`, `prometheus.local.yml`, `litellm/deploy/production/.env.production`, and `litellm/deploy/production/config.yaml`. Back up only files the operation could replace. Avoid broad clean, reset, or checkout commands
+Preserve user changes with a named stash when necessary and track its restoration. Record only existence and hashes for ignored runtime inputs, including `.env`, `model_prices.local.json`, `litellm/deploy/production/prometheus.local.yml`, `litellm/deploy/production/.env.production`, and `litellm/deploy/production/config.yaml`. Back up only files the operation could replace. Avoid broad clean, reset, or checkout commands
 
 On the production checkout, resolve bind mounts using the Compose files and environment selection in `scripts/release.sh`. Record the owner, group, mode, and ACL of each source and each required file inside a mounted directory. Include any additional ignored inputs in the hash check
 

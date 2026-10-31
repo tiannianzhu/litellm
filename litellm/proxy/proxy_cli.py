@@ -1947,6 +1947,12 @@ def run_server(
                         flush=True,
                     )
                     sys.exit(1)
+            from litellm.proxy.db.prisma_client import should_update_prisma_schema
+
+            disable_schema_update: Final = general_settings.get("disable_prisma_schema_update")
+            should_update_schema: Final = should_update_prisma_schema(
+                disable_schema_update if isinstance(disable_schema_update, (bool, str)) else None
+            )
             from litellm.secret_managers.main import get_secret
 
             env_disable_prepared_statements: Final = token_auth_flag_enabled(
@@ -2064,18 +2070,10 @@ def run_server(
             )
             from litellm_proxy_extras.prisma_toolchain import prisma_cli_available
 
-            is_prisma_runnable: Final = prisma_cli_available()
+            if should_update_schema:
+                if prisma_cli_available():
+                    from litellm.proxy.db.prisma_client import PrismaManager
 
-            if is_prisma_runnable:
-                from litellm.proxy.db.check_migration import check_prisma_schema_diff
-                from litellm.proxy.db.prisma_client import (
-                    PrismaManager,
-                    should_update_prisma_schema,
-                )
-
-                if should_update_prisma_schema(general_settings.get("disable_prisma_schema_update")) is False:
-                    check_prisma_schema_diff(db_url=None)
-                else:
                     use_v2_resolver: Final = resolve_v2_migration_resolver(
                         use_legacy_flag=use_legacy_migration_resolver,
                         env_value=os.getenv("USE_V2_MIGRATION_RESOLVER"),
@@ -2124,15 +2122,15 @@ def run_server(
                             )
                         )
                         sys.exit(1)
-            else:
-                print(
-                    terminal_text(
-                        "\033[1;31mLiteLLM Proxy: a database URL is set but the prisma CLI is neither on PATH nor importable "
-                        "as a package, so the database cannot be set up. Install it with `pip install 'litellm[extra_proxy]'` "
-                        "or run a shipped LiteLLM image.\033[0m"
+                else:
+                    print(
+                        terminal_text(
+                            "\033[1;31mLiteLLM Proxy: a database URL is set but the prisma CLI is neither on PATH nor importable "
+                            "as a package, so the database cannot be set up. Install it with `pip install 'litellm[extra_proxy]'` "
+                            "or run a shipped LiteLLM image.\033[0m"
+                        )
                     )
-                )
-                sys.exit(1)
+                    sys.exit(1)
         pgbouncer_settings: Final = PgBouncerSettings()
         upstream_database_url: Final = os.getenv("DATABASE_URL")
         if pgbouncer_settings.enabled and upstream_database_url is not None:
@@ -2150,6 +2148,8 @@ def run_server(
                 )
                 sys.exit(1)
             export_pooled_database_url(pooled_database_url)
+        if prometheus_metrics_port == port:
+            raise click.UsageError("--prometheus_metrics_port must differ from --port")
         port = ProxyInitializationHelpers.serving_port(port)
         if prometheus_metrics_port == port:
             raise click.UsageError("--prometheus_metrics_port must differ from --port")

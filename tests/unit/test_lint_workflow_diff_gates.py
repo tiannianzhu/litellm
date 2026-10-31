@@ -711,7 +711,7 @@ def _mirror_entry(entry: Path, target: Path, moved_away: frozenset[str]) -> None
 
 
 def _check_out_repo_in_layout(checkout: Path, moves: Mapping[str, str]) -> str:
-    _mirror(REPO_ROOT, checkout, frozenset(moves))
+    _mirror(REPO_ROOT, checkout, frozenset(moves) | frozenset(moves.values()))
     for current, before in moves.items():
         (checkout / before).parent.mkdir(parents=True, exist_ok=True)
         (checkout / before).symlink_to(REPO_ROOT / current)

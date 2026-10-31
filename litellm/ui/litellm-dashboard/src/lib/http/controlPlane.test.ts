@@ -2,7 +2,19 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { controlPlaneApi, discoverControlPlane } from "./controlPlane";
 
 describe("root-mounted control plane API", () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  it("discovers the dashboard mode at the configured UI path", async () => {
+    vi.stubEnv("NEXT_PUBLIC_LITELLM_UI_CONFIG_PATH", "/gateway/.well-known/litellm-ui-config");
+    const fetch = vi.fn().mockResolvedValue(Response.json({ mode: "proxy" }));
+    vi.stubGlobal("fetch", fetch);
+
+    await expect(discoverControlPlane()).resolves.toBeNull();
+    expect(fetch).toHaveBeenCalledWith("/gateway/.well-known/litellm-ui-config", expect.anything());
+  });
 
   it.each(["", "/gateway"])("discovers and signs in with server root %j", async (rootPath) => {
     const fetch = vi

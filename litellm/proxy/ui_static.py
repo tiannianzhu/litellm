@@ -38,6 +38,9 @@ from litellm.types.proxy.discovery_endpoints.ui_discovery_endpoints import LITEL
 _PACKAGED_UI_PATH: Final = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_experimental", "out")
 _ASSET_PREFIX: Final = "/litellm-asset-prefix"
 _CONTROL_PLANE_UI_MARKER: Final = "litellm-control-plane-ui.txt"
+_BAKED_ROOT_MARKER: Final = ".litellm_ui_root_path_baked"
+_FAVICON_PATH: Final = b"/get_favicon"
+_FAVICON_LITERAL: Final = re.compile(rb"""(?<=["'])/get_favicon(?=["'\\])""")
 _REWRITABLE_ASSETS: Final = (".html", ".js", ".mjs", ".css", ".json", ".map", ".txt", ".svg", ".webmanifest")
 _PROXY_BINARY_ASSETS: Final = (".png", ".jpg", ".jpeg", ".gif", ".ico", ".woff", ".woff2", ".ttf", ".eot")
 _MAX_REWRITTEN_BYTES: Final = 32 * 1024 * 1024
@@ -170,24 +173,40 @@ def _replace_chunk(chunk: bytes, old: bytes, new: bytes, *, final: bool) -> tupl
     return chunk.replace(old, new), b""
 
 
+def _rewrite_favicon(content: bytes, root: bytes) -> bytes:
+    if _FAVICON_PATH not in content:
+        return content
+    return _FAVICON_LITERAL.sub(lambda _: root + _FAVICON_PATH, content)
+
+
+def _replace_favicon_chunk(chunk: bytes, root: bytes, *, final: bool) -> tuple[bytes, bytes]:
+    if final:
+        return _rewrite_favicon(chunk, root), b""
+    tail: Final = chunk[-(len(_FAVICON_PATH) + 1) :]
+    quote: Final = max(tail.rfind(b'"'), tail.rfind(b"'"))
+    if quote < 0 or not _FAVICON_PATH.startswith(tail[quote + 1 :]):
+        return _rewrite_favicon(chunk, root), b""
+    split: Final = len(chunk) - len(tail) + quote
+    return _rewrite_favicon(chunk[: split + 1], root)[:-1], chunk[split:]
+
+
 class _ProxyRewrite:
-    def __init__(self, root: str, pending: tuple[bytes, ...] = (b"", b"", b"")) -> None:
-        root_bytes: Final = root.encode()
-        self.rules: Final = (
-            (b"\r\n", b"\n"),
-            (_ASSET_PREFIX.encode(), root_bytes),
-            (LITELLM_UI_CONFIG_PATH.encode(), root_bytes + UI_CONFIG_PATH.encode()),
-        )
+    def __init__(self, root: str, pending: tuple[bytes, ...] = (b"", b"", b"", b"")) -> None:
+        self.root: Final = root.encode()
         self.pending = pending
 
     def apply(self, chunk: bytes, *, final: bool) -> bytes:
-        pending: Final[list[bytes]] = []  # mutable-ok: accumulate bounded rewrite carry for each rule
-        output = chunk  # rebind-ok: each rewrite consumes the previous rule's output
-        for index, (old, new) in enumerate(self.rules):
-            replaced, remainder = _replace_chunk(self.pending[index] + output, old, new, final=final)
-            pending.append(remainder)
-            output = replaced.replace(b"\r", b"\n") if index == 0 else replaced
-        self.pending = tuple(pending)
+        newlines, newline_pending = _replace_chunk(self.pending[0] + chunk, b"\r\n", b"\n", final=final)
+        favicon, favicon_pending = _replace_favicon_chunk(
+            self.pending[1] + newlines.replace(b"\r", b"\n"), self.root, final=final
+        )
+        assets, asset_pending = _replace_chunk(
+            self.pending[2] + favicon, _ASSET_PREFIX.encode(), self.root, final=final
+        )
+        output, config_pending = _replace_chunk(
+            self.pending[3] + assets, LITELLM_UI_CONFIG_PATH.encode(), self.root + UI_CONFIG_PATH.encode(), final=final
+        )
+        self.pending = (newline_pending, favicon_pending, asset_pending, config_pending)
         return output
 
 
@@ -516,7 +535,7 @@ class _ProxyUIFiles(_UIFiles):
         if self.flat_routes and response.status_code == 404:
             raise HTTPException(status_code=404)
         path: Final = os.fspath(response.path)
-        if path.endswith(_PROXY_BINARY_ASSETS):
+        if not self.root or path.endswith(_PROXY_BINARY_ASSETS):
             return await self._native_response(response, scope)(scope, receive, send)
         try:
             source: Final = await open_file(path, "rb")
@@ -582,13 +601,13 @@ class _ProxyUIFiles(_UIFiles):
 
 
 def _rewrite_proxy_asset(body: bytes, root: str) -> bytes:
-    if b"/litellm" not in body and b"\r" not in body:
+    if b"/litellm" not in body and b"\r" not in body and _FAVICON_PATH not in body:
         return body
     try:
-        content: Final = body.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        body.decode("utf-8")
     except UnicodeDecodeError:
         return body
-    return _with_server_root(content, root).encode("utf-8")
+    return _ProxyRewrite(root).apply(body, final=True)
 
 
 def mount_admin_ui(app: FastAPI) -> str:
@@ -627,9 +646,10 @@ def _mount_ui_at_path(
         writable: Final = os.access(path, os.W_OK)
         rewrite_proxy: Final = bool(proxy_root) and writable
         flat_routes: Final = not restructured and (rewrite_proxy or (shared and (writable or api_matches is not None)))
+        rewrite_root: Final = "" if os.path.isfile(os.path.join(path, _BAKED_ROOT_MARKER)) else proxy_root
         proxy_cache: Final = _RepresentationCache(_MAX_PROXY_REWRITTEN_BYTES) if rewrite_proxy else None
-        if proxy_cache is not None:
-            _preindex_large_assets(path, proxy_root, proxy_cache)
+        if proxy_cache is not None and rewrite_root:
+            _preindex_large_assets(path, rewrite_root, proxy_cache)
         for mount, directory, name in (
             ("/_next", assets, "next_static"),
             (f"{_ASSET_PREFIX}/_next", assets, "next_static"),
@@ -657,7 +677,7 @@ def _mount_ui_at_path(
                         directory,
                         html=html,
                         flat_routes=html and flat_routes,
-                        root=proxy_root,
+                        root=rewrite_root,
                         rewritten_assets=proxy_cache,
                     ),
                     name=name,

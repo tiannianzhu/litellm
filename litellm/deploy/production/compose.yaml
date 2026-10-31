@@ -1,0 +1,71 @@
+name: litellm
+
+services:
+  litellm:
+    image: litellm-local:${LITELLM_VERSION:?Set LITELLM_VERSION, normally via scripts/release.sh}
+    build:
+      labels:
+        org.opencontainers.image.revision: "${LITELLM_REVISION:?Set LITELLM_REVISION, normally via scripts/release.sh}"
+      args:
+        SERVER_ROOT_PATH:
+        CARGO_PROFILE_RELEASE_LTO: ${LITELLM_DOCKER_LTO:-fat}
+    command:
+      - "--config=/app/config.yaml"
+    env_file: !override
+      - ../production/.env.production
+    environment: !override
+      DATABASE_URL: "postgresql://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@db:5432/${POSTGRES_DB:?}"
+      DISABLE_SCHEMA_UPDATE: "true"
+      SERVER_ROOT_PATH:
+      LITELLM_MIGRATION_DIR: /tmp/litellm-migrations
+    volumes:
+      - ../production/config.yaml:/app/config.yaml:ro
+      - ../production/callbacks:/app/callbacks:ro
+    stop_grace_period: 60s
+    restart: unless-stopped
+
+  db:
+    image: postgres:19
+    environment:
+      - POSTGRES_DB
+      - POSTGRES_USER
+      - POSTGRES_PASSWORD
+    volumes: !override
+      - postgres_data:/var/lib/postgresql
+    ports: !override []
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+    restart: unless-stopped
+
+  prometheus:
+    volumes:
+      - ../production/prometheus.local.yml:/etc/prometheus/prometheus.yml:ro
+      - ../production/prometheus.alerts.yml:/etc/prometheus/prometheus.alerts.yml:ro
+    ports: !override []
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager
+    profiles:
+      - monitoring
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+    volumes:
+      - ../production/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    restart: unless-stopped
+
+  feishu-alert-webhook:
+    image: python:3.13-alpine
+    profiles:
+      - monitoring
+    command: ["python", "/app/feishu_adapter.py"]
+    environment:
+      FEISHU_WEBHOOK_URL:
+    volumes:
+      - ../production/alertmanager-feishu/feishu_adapter.py:/app/feishu_adapter.py:ro
+    restart: unless-stopped
+
+volumes:
+  alertmanager_data:
