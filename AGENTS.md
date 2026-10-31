@@ -73,6 +73,10 @@ The five lint gates (`litellm/scripts/ruff_strict_gate.py`, `litellm/scripts/typ
 
 Before every push that changes Python, run `make check-light` and fix what it reports. It runs ruff, the strict ruff rules, the type discipline and test quality checkers, basedpyright on the changed `litellm/` files, and `ruff format --check` on only the Python files your branch changed (committed, staged, unstaged, and untracked), compares each rule's count in those files against the merge base, and prints the file and line of anything your change added. It usually takes under a minute where `make check` takes several, apart from the first run, which builds `.venv-typecheck`. It runs only those checks. It can miss an error your change causes in a file you didn't touch, and it skips everything else CI's lint runs, such as the dashboard, OpenAPI, import, MCP operation boundary, and raw HTTP client checks and the `tests/e2e` basedpyright run, so CI's whole-tree gates stay the final word and `make check` is still the way to reproduce them. `make check` does not run CI's `uv lock --check` or its two `tests/code_coverage_tests/check_migrations_*.py` scripts, so run those directly when you change `pyproject.toml` or a migration. On a branch that targets something other than the default branch, pass the target, e.g. `make check-light BASE_REF=origin/<target branch>` locally
 
+For this fork, `make check` selects checks from staged paths when files are staged. Otherwise it uses the complete local patch stack against its merge-base with `upstream/main`. The working tree must contain exactly the changes being evaluated
+
+Local checks resolve their base through `litellm/scripts/default_branch.py`: explicit `--base` takes precedence over `BASE_REF`, then the default is local `upstream/main`. The ref must have a merge-base with `HEAD`; resolution never fetches. Use `make check BASE_REF=<ref>` or a standalone gate's `--base <ref>` to override it. Run `make lint-fetch-base` explicitly to update `upstream/main`
+
 `make check` (f.k.a. `make pre-commit`, which still works identically as an alias) saves its complete output to a log file in .git (overwriting previous logs) and prints that path as its first and last output lines. To inspect a run, read or grep that log instead of re-running the multi-minute checks just to see a different slice
 
 `make check`, `make lint`, `litellm/scripts/pre_commit_lint.sh`, and the standalone lint gates (`litellm/scripts/ruff_strict_gate.py`, `litellm/scripts/type_discipline_gate.py`, `litellm/scripts/type_check_gate.py`) each hold one of 2 machine-wide slots, so when other sessions or worktrees on the same box are already running heavy work, yours prints "all N machine-wide slots are busy" followed by "queueing" and then stays quiet until a slot frees. Give the command a long timeout and let it wait rather than killing it, retrying it, or assuming it hung. Don't change the # of machine-wide slots or make it unlimited by setting `LITELLM_GATE_SLOTS=0`
@@ -83,7 +87,11 @@ If you get an LIT001 fail, refactor the code to follow functional programming be
 
 Every lint or type suppression must name the exact rule inside brackets and carry a reason comment, e.g. `# pyright: ignore[reportArgumentType]  # stubs lack async overload` or `# noqa: TID251  # <reason>`. `# type: ignore` is banned (LIT009): `[tool.pyright]` in pyproject.toml sets `enableTypeIgnoreComments` to false, so it silently does nothing
 
-Commit and push your work when you're done without asking
+Validate changes and obtain independent review of the final diff. Fix findings, then revalidate and get the revised diff reviewed again
+
+Commit and push only after validation and review pass, following the user's instructions. Tests and lint do not replace review
+
+Respect ignore rules. Track ignored files only with explicit user authorization
 
 When referencing or running models (coding, QA'ing, writing docs, writing tests, etc.), use the latest model in that model family unless otherwise specified. Treat your training knowledge, memories, configs, and tests as stale, and determine the family's latest with model_prices_and_context_window.json or the web
 
