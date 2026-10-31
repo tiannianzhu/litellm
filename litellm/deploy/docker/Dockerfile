@@ -72,8 +72,16 @@ WORKDIR /ui
 COPY litellm/ui/litellm-dashboard/package.json litellm/ui/litellm-dashboard/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --prefer-offline
 
+ARG SERVER_ROOT_PATH
+ENV SERVER_ROOT_PATH=$SERVER_ROOT_PATH
+
 COPY litellm/ui/litellm-dashboard/ ./
-RUN npm run build
+RUN --mount=type=cache,target=/ui/.next/cache \
+    npm run build && \
+    touch /ui/out/.litellm_ui_ready && \
+    if [ -n "$(printf '%s' "$SERVER_ROOT_PATH" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s#^/*##;s#/*$##')" ]; then \
+        touch /ui/out/.litellm_ui_root_path_baked; \
+    fi
 
 # Builder stage
 FROM $LITELLM_BUILD_IMAGE AS builder-os-standard
@@ -143,7 +151,8 @@ COPY litellm/packaging/litellm-proxy/pyproject.toml litellm/packaging/litellm-pr
 
 FROM builder-deps AS builder-deps-standard
 # Install third-party dependencies (cached unless pyproject.toml/uv.lock change)
-RUN uv sync --frozen --no-install-project --no-install-workspace --no-default-groups --no-editable \
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-install-project --no-install-workspace --no-default-groups --no-editable \
     --extra proxy \
     --extra proxy-runtime \
     --group admin-mcp \
@@ -152,6 +161,11 @@ RUN uv sync --frozen --no-install-project --no-install-workspace --no-default-gr
     --extra saml \
     --extra bedrock-realtime \
     --python python3.13
+
+COPY litellm/schema.prisma litellm/schema.prisma
+RUN --mount=type=cache,target=/root/.npm \
+    HOME=/opt/prisma XDG_CACHE_HOME=/opt/prisma/.cache PRISMA_BINARY_CACHE_DIR=/opt/prisma/binaries \
+    prisma generate --schema=litellm/schema.prisma
 
 FROM builder-deps AS builder-deps-fips
 RUN uv venv --system-site-packages --python python3.13 /app/.venv
@@ -175,14 +189,76 @@ COPY . .
 RUN rm -rf litellm/proxy/_experimental/out
 COPY --from=ui-builder /ui/out/. litellm/proxy/_experimental/out/
 
-# Build Admin UI before final sync (applies the enterprise color override when present)
-RUN sed -i 's/\r$//' litellm/deploy/docker/build_admin_ui.sh && chmod +x litellm/deploy/docker/build_admin_ui.sh && ./litellm/deploy/docker/build_admin_ui.sh
-
 FROM builder-source AS builder-app-standard
-# Install project and workspace packages (fast - deps already cached)
 ARG MATURIN_PEP517_ARGS=""
-RUN uv build --package litellm-proxy --wheel --out-dir /wheels
-RUN uv sync --frozen --no-install-package litellm-proxy --no-default-groups --no-editable \
+ARG CARGO_PROFILE_RELEASE_LTO
+RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/root/.cargo/git \
+    --mount=type=cache,id=litellm-release-target-v2,target=/app/litellm/rust/target,sharing=locked \
+    bash -euo pipefail <<'SH'
+export CARGO_TARGET_DIR=/app/litellm/rust/target/artifacts MATURIN_PEP517_USE_BASE_PYTHON=1
+python3.13 - <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import time
+from typing import Final
+
+target: Final = Path(os.environ["CARGO_TARGET_DIR"])
+state: Final = target.parent / "source-mtimes.json"
+now: Final = time.time_ns()
+
+def read_source_mtimes() -> dict[str, tuple[str, int]]:
+    try:
+        saved: Final = json.loads(state.read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+    if not isinstance(saved, dict) or state.stat().st_mtime_ns >= now:
+        return {}
+    # A build interrupted before the clock moved back can leave newer Cargo fingerprints.
+    for directory, _, filenames in target.walk():
+        if any((directory / name).lstat().st_mtime_ns >= now for name in filenames):
+            return {}
+    return saved
+
+workspace_files: Final = subprocess.check_output([
+    "find", "litellm/rust", "-path", "litellm/rust/target", "-prune", "-o",
+    "(", "-type", "f", "-o", "-type", "l", ")", "-print0",
+]).split(b"\0")[:-1]
+inputs: Final = (
+    *map(os.fsdecode, workspace_files),
+    "litellm/proxy/auth/public_key.pem",
+    "model_prices_and_context_window.json",
+)
+# A changed symlink can point to an older file that Cargo would consider fresh.
+has_symlinks: Final = any(Path(path).is_symlink() for path in inputs)
+previous: Final = {} if has_symlinks else read_source_mtimes()
+if not previous and target.exists():
+    shutil.rmtree(target)
+if has_symlinks:
+    state.unlink(missing_ok=True)
+    raise SystemExit(0)
+
+def source_entry(path: str) -> tuple[str, tuple[str, int]]:
+    with open(path, "rb") as source:
+        digest: Final = hashlib.file_digest(source, "sha256").hexdigest()
+    old_digest, old_mtime = previous.get(path, (None, now))
+    mtime: Final = old_mtime if digest == old_digest else now
+    os.utime(path, ns=(mtime, mtime))
+    return path, (digest, mtime)
+
+# Record the source state before either Cargo build can update the shared target.
+pending: Final = state.with_suffix(".tmp")
+pending.write_text(json.dumps(dict(map(source_entry, inputs))))
+pending.replace(state)
+PY
+uv build --package litellm-proxy --wheel --out-dir /wheels
+uv sync --frozen --no-install-package litellm-proxy --no-default-groups --no-editable \
+    --reinstall-package litellm --reinstall-package litellm-enterprise --reinstall-package litellm-proxy-extras \
     --extra proxy \
     --extra proxy-runtime \
     --group admin-mcp \
@@ -191,10 +267,14 @@ RUN uv sync --frozen --no-install-package litellm-proxy --no-default-groups --no
     --extra saml \
     --extra bedrock-realtime \
     --python python3.13
+SH
 
 RUN uv pip install --python /app/.venv/bin/python --no-deps /wheels/litellm_proxy-*.whl
 
 FROM builder-source AS builder-app-fips
+ARG SERVER_ROOT_PATH
+RUN sed -i 's/\r$//' litellm/deploy/docker/build_admin_ui.sh && chmod +x litellm/deploy/docker/build_admin_ui.sh && ./litellm/deploy/docker/build_admin_ui.sh
+
 ENV AWS_LC_FIPS_SYS_CC=clang
 ARG MATURIN_PEP517_ARGS="--features fips"
 RUN uv sync --frozen --no-install-package litellm-proxy --no-default-groups --no-editable \
@@ -208,12 +288,12 @@ RUN uv sync --frozen --no-install-package litellm-proxy --no-default-groups --no
     --extra bedrock-realtime \
     --python python3.13
 
-FROM builder-app-${FLAVOR} AS builder
-RUN cp -r litellm/enterprise litellm/runtime "$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/litellm/"
-
 RUN HOME=/opt/prisma XDG_CACHE_HOME=/opt/prisma/.cache PRISMA_BINARY_CACHE_DIR=/opt/prisma/binaries \
     npm_config_cache=/root/.npm \
     prisma generate --schema=litellm/schema.prisma
+
+FROM builder-app-${FLAVOR} AS builder
+RUN cp -r litellm/enterprise litellm/runtime "$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/litellm/"
 
 RUN sed -i 's/\r$//' litellm/deploy/docker/docker-entrypoint.sh && chmod +x litellm/deploy/docker/docker-entrypoint.sh
 
