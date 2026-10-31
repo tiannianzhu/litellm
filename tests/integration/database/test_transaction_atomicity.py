@@ -3,13 +3,25 @@ import uuid
 from contextlib import ExitStack
 from hashlib import sha256
 from typing import Final
+from urllib.parse import urlsplit
 
 import psycopg
 import pytest
 from psycopg import sql
 
 from integration._support.client import Gateway
-from integration._support.database import read_rows
+from integration._support.database import isolated_schema, read_rows
+
+
+def test_isolated_schema_preserves_libpq_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    parsed: Final = urlsplit(os.environ["DATABASE_URL"])
+    query: Final = "options=-c%20statement_timeout%3D1000&application_name=qa+worker&connection_limit=1"
+    monkeypatch.setenv("DATABASE_URL", parsed._replace(query="&".join(filter(None, (parsed.query, query)))).geturl())
+    with isolated_schema() as database:
+        row: Final = database.connection.execute(
+            "SELECT current_schema(), current_setting('statement_timeout'), current_setting('application_name')"
+        ).fetchone()
+        assert row == (database.schema, "1s", "qa+worker")
 
 
 @pytest.mark.covers("other.database.access_group.failed_second_write_rolls_back_first")

@@ -41,16 +41,28 @@ def default_branch(repo_root: Path) -> str:
 
 
 def resolve_base_ref(base_ref: str | None, repo_root: Path) -> str:
-    if base_ref:
-        return base_ref
-    branch: Final = default_branch(repo_root)
-    _git(repo_root, "fetch", "--quiet", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
-    return f"origin/{branch}"
+    resolved: Final = base_ref or "upstream/main"
+    try:
+        if (
+            base_ref
+            and _git(repo_root, "rev-parse", "--is-shallow-repository") == "true"
+            and _git(repo_root, "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}") == base_ref
+        ):
+            return base_ref
+        _git(repo_root, "merge-base", resolved, "HEAD")
+    except SystemExit as exc:
+        raise SystemExit(
+            f"Cannot resolve the merge base with local {resolved}. "
+            "Run make lint-fetch-base or pass --base <ref> (BASE_REF=<ref> with make)."
+        ) from exc
+    return resolved
 
 
 def main() -> None:
-    parser: Final = argparse.ArgumentParser(description="Resolve the live default branch of origin.")
-    parser.add_argument("--base", help="Explicit comparison ref; skips default-branch discovery")
+    parser: Final = argparse.ArgumentParser(
+        description="Resolve the local comparison ref or query origin's default branch."
+    )
+    parser.add_argument("--base", help="Comparison ref (default: upstream/main)")
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
     parser.add_argument("--branch", action="store_true", help="Print only the default branch name, without fetching")
     args: Final = parser.parse_args()
