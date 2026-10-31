@@ -7,6 +7,9 @@
  */
 export let serverRootPath = "/";
 
+export const getUiConfigPath = () =>
+  process.env.NEXT_PUBLIC_LITELLM_UI_CONFIG_PATH ?? "/litellm/.well-known/litellm-ui-config";
+
 export const setServerRootPath = (rootPath: string): void => {
   serverRootPath = rootPath;
 };

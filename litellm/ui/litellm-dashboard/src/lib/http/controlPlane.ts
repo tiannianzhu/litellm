@@ -1,3 +1,4 @@
+import { getUiConfigPath } from "@/lib/serverRootPath";
 import type { components } from "./controlPlaneSchema";
 
 type Schema = components["schemas"];
@@ -9,7 +10,7 @@ export type ControlPlaneRoleInput = Schema["RoleSpec"];
 export const controlPlaneSessionKey = (prefix: string) => `litellm_control_plane_session:${prefix}`;
 
 export async function discoverControlPlane() {
-  const response = await fetch("/litellm/.well-known/litellm-ui-config", {
+  const response = await fetch(getUiConfigPath(), {
     headers: { Accept: "application/json" },
     credentials: "omit",
     redirect: "error",

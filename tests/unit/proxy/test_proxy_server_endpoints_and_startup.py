@@ -50,6 +50,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     install_model_cost_map,
 )
 from litellm.litellm_core_utils.model_cost_table import publish
+from litellm.proxy import ui_static
 from litellm.proxy._types import (
     AwsErrorTypeProxyException,
     LitellmUserRoles,
@@ -67,7 +68,7 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import Wind
 from litellm.proxy.hooks.parallel_request_limiter_v3 import RequestRateLimiterStash
 from litellm.proxy.proxy_server import app, aws_error_type_exception_handler, initialize, openai_exception_handler
 from litellm.proxy.spend_tracking import legacy_spend_counters
-from litellm.proxy.ui_static import restructure_ui_html_files
+from litellm.proxy.ui_static import mount_admin_ui, restructure_ui_html_files
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.rate_limits import RateLimitScope, RateLimitStore
@@ -939,48 +940,79 @@ def test_ui_slash_redirects_stay_on_the_public_host(
     assert response.headers["location"] == expected_location
 
 
-def test_restructure_always_happens(monkeypatch):
-    """
-    Test that restructuring logic always executes regardless of LITELLM_NON_ROOT setting.
-    In development (is_non_root=False), restructuring happens directly in _experimental/out.
-    In non-root Docker (is_non_root=True), restructuring happens in /var/lib/litellm/ui.
-    """
-    # Test Case 1: is_non_root is True - restructuring happens in /var/lib/litellm/ui
-    monkeypatch.setenv("LITELLM_NON_ROOT", "true")
+@pytest.mark.parametrize("cache_bytes", (4096, 1024 * 1024), ids=("streamed", "buffered"))
+def test_unbaked_ui_applies_runtime_prefix_without_changing_packaged_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache_bytes: int
+) -> None:
+    packaged: Final = tmp_path / "packaged"
+    runtime: Final = tmp_path / "runtime"
+    assets: Final = packaged / "_next" / "static"
+    assets.mkdir(parents=True)
+    html: Final = '<link href="/get_favicon"><script src="/litellm-asset-prefix/_next/static/app.js"></script>'
+    padding: Final = b" " * (256 * 1024 - len(rb"const icon=\"/get"))
+    script: Final = (
+        padding + rb'const icon=\"/get_favicon\";const external="/other/get_favicon";'
+        rb'fetch("/litellm/.well-known/litellm-ui-config");'
+    )
+    (packaged / "index.html").write_text(html)
+    (packaged / "login.html").write_text("Login")
+    (assets / "app.js").write_bytes(script)
+    (assets / "image.png").write_bytes(b'"/get_favicon"')
+    monkeypatch.setattr(ui_static, "_PACKAGED_UI_PATH", str(packaged))
+    monkeypatch.setattr(ui_static, "_MAX_PROXY_REWRITTEN_BYTES", cache_bytes)
+    monkeypatch.setenv("LITELLM_UI_PATH", str(runtime))
+    ui_app: Final = FastAPI(root_path="/gateway")
+    mount_admin_ui(ui_app)
+    client: Final = TestClient(ui_app)
 
-    runtime_ui_path = "/var/lib/litellm/ui"
-    packaged_ui_path = "/some/packaged/ui/path"
+    page: Final = client.get("/gateway/ui/")
+    asset: Final = client.get("/gateway/_next/static/app.js")
+    start: Final = len(padding) + len(rb"const icon=\"")
+    end: Final = start + len(b"/gateway/get_favicon") - 1
+    ranged: Final = client.get("/gateway/_next/static/app.js", headers={"Range": f"bytes={start}-{end}"})
+    login: Final = client.get("/gateway/ui/login/")
+    image: Final = client.get("/gateway/_next/static/image.png")
 
-    # Simulate the logic from proxy_server.py
-    is_non_root = os.getenv("LITELLM_NON_ROOT", "").lower() == "true"
-    if is_non_root:
-        ui_path = runtime_ui_path
-    else:
-        ui_path = packaged_ui_path
+    assert (page.status_code, page.text) == (
+        200,
+        '<link href="/gateway/get_favicon"><script src="/gateway/_next/static/app.js"></script>',
+    )
+    assert (asset.status_code, asset.content) == (
+        200,
+        padding + rb'const icon=\"/gateway/get_favicon\";const external="/other/get_favicon";'
+        rb'fetch("/gateway/.well-known/litellm-ui-config");',
+    )
+    assert (ranged.status_code, ranged.content) == (206, b"/gateway/get_favicon")
+    assert (login.status_code, login.text) == (200, "Login")
+    assert (image.status_code, image.content) == (200, b'"/get_favicon"')
+    assert (packaged / "index.html").read_text() == html
+    assert (packaged / "login.html").read_text() == "Login"
+    assert (assets / "app.js").read_bytes() == script
+    assert (runtime / "index.html").read_text() == html
+    assert (runtime / "_next" / "static" / "app.js").read_bytes() == script
 
-    # Restructuring always happens now, regardless of ui_path vs packaged_ui_path
-    should_restructure = True
 
-    assert is_non_root is True
-    assert should_restructure is True
-    assert ui_path == runtime_ui_path
+def test_baked_ui_keeps_build_time_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assets: Final = tmp_path / "_next" / "static"
+    assets.mkdir(parents=True)
+    (tmp_path / ".litellm_ui_root_path_baked").touch()
+    html: Final = '<link href="/gateway/get_favicon"><script src="/gateway/_next/static/app.js"></script>'
+    script: Final = 'fetch("/litellm/.well-known/litellm-ui-config");const icon="/get_favicon";'
+    (tmp_path / "index.html").write_text(html)
+    (tmp_path / "login.html").write_text("Login")
+    (assets / "app.js").write_text(script)
+    monkeypatch.setenv("LITELLM_UI_PATH", str(tmp_path))
+    ui_app: Final = FastAPI(root_path="/gateway")
+    mount_admin_ui(ui_app)
+    client: Final = TestClient(ui_app)
 
-    # Test Case 2: is_non_root is False - restructuring happens directly in packaged_ui_path
-    monkeypatch.delenv("LITELLM_NON_ROOT", raising=False)
+    page: Final = client.get("/gateway/ui/")
+    asset: Final = client.get("/gateway/_next/static/app.js")
+    login: Final = client.get("/gateway/ui/login/")
 
-    # Simulate the logic from proxy_server.py
-    is_non_root = os.getenv("LITELLM_NON_ROOT", "").lower() == "true"
-    if is_non_root:
-        ui_path = runtime_ui_path
-    else:
-        ui_path = packaged_ui_path
-
-    # Restructuring always happens now, even when ui_path == packaged_ui_path
-    should_restructure = True
-
-    assert is_non_root is False
-    assert should_restructure is True
-    assert ui_path == packaged_ui_path
+    assert (page.status_code, page.text) == (200, html)
+    assert (asset.status_code, asset.text) == (200, script)
+    assert (login.status_code, login.text) == (200, "Login")
 
 
 def _mock_scheduled_proxy_config() -> MagicMock:

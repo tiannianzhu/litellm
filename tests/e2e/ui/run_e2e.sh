@@ -32,6 +32,7 @@ MOCK_PID=""
 MOCK_PRESIDIO_PID=""
 PROXY_PID=""
 PROXY_LOG=""
+E2E_UI_DIR=""
 
 # Ports, overridable so two checkouts can run this harness at the same time --
 # otherwise a second run aborts on "port 4000 is in use" and the only way out is
@@ -87,6 +88,7 @@ cleanup() {
   [ -n "$MOCK_PRESIDIO_PID" ] && kill "$MOCK_PRESIDIO_PID" 2>/dev/null || true
   [ -n "$PROXY_PID" ] && kill "$PROXY_PID" 2>/dev/null || true
   [ -n "$PROXY_LOG" ] && rm -f "$PROXY_LOG" || true
+  [ -n "$E2E_UI_DIR" ] && rm -rf -- "$E2E_UI_DIR"
   if [ "$IS_CI" = "false" ]; then
     docker stop "$CONTAINER_NAME" 2>/dev/null || true
   fi
@@ -175,24 +177,26 @@ cd "$DASHBOARD_DIR"
 # because the deps that provide `next` were never installed.
 npm install
 npm run build
-# Copy the fresh build to the proxy's static UI directory
-cp -r "$DASHBOARD_DIR/out/" "$REPO_ROOT/litellm/proxy/_experimental/out/"
 
-# Restructure HTML files so extensionless routes work (e.g. /ui/login)
-# Next.js export produces login.html; the proxy expects login/index.html
-find "$REPO_ROOT/litellm/proxy/_experimental/out" -name '*.html' ! -name 'index.html' | while read -r htmlfile; do
-  target_dir="${htmlfile%.html}"
-  target_path="$target_dir/index.html"
-  mkdir -p "$target_dir"
-  mv "$htmlfile" "$target_path"
-done
-echo "UI build copied and restructured"
+# Keep test artifacts out of the tracked packaged UI directory.
+E2E_UI_DIR="$(mktemp -d "${TMPDIR:-/tmp}/litellm-e2e-ui.XXXXXX")"
+export LITELLM_UI_PATH="$E2E_UI_DIR"
+cp -r "$DASHBOARD_DIR/out/." "$E2E_UI_DIR/"
 
 # --- Python environment ---
 echo "=== Setting up Python environment ==="
 cd "$REPO_ROOT"
 export UV_PYTHON="${UV_PYTHON:-3.13}"
 uv sync --group dev --group proxy-dev --extra proxy --frozen --quiet
+LITELLM_LOCAL_MODEL_COST_MAP=True uv run --no-sync python - "$E2E_UI_DIR" <<'PY'
+import sys
+
+from litellm.proxy.ui_static import restructure_ui_html_files
+
+restructure_ui_html_files(sys.argv[1])
+PY
+echo "UI build copied to $E2E_UI_DIR and restructured"
+
 uv run --no-sync python -m prisma generate --schema litellm/proxy/schema.prisma
 
 echo "=== Pushing Prisma schema to database ==="
