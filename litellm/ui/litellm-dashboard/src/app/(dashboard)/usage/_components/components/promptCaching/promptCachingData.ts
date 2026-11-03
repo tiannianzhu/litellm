@@ -210,6 +210,9 @@ const computeSplitTrend = (
 const estimateMissedSavings = (uncachedTokens: number, netSavingsPerCachedToken: number | null): number | null =>
   netSavingsPerCachedToken === null ? null : Number((uncachedTokens * netSavingsPerCachedToken).toFixed(2));
 
+const modelCacheSavingsRate = (acc: ModelAccumulator | undefined): number | null =>
+  acc ? positiveCacheSavingsRate(acc.cacheReadTokens + acc.cacheWriteTokens, acc.realizedSavings) : null;
+
 const isMaterial = (estMissedSavings: number | null): boolean =>
   estMissedSavings === null || estMissedSavings >= MIN_EST_MISSED_SAVINGS_USD;
 
@@ -217,11 +220,10 @@ interface ModelRowContext {
   sortedDates: readonly string[];
   latestDates: ReadonlySet<string>;
   thresholdPct: number;
-  netSavingsPerCachedToken: number | null;
 }
 
 const buildModelRow = (model: string, acc: ModelAccumulator, ctx: ModelRowContext): ModelPromptCachingRow => {
-  const { sortedDates, latestDates, thresholdPct, netSavingsPerCachedToken } = ctx;
+  const { sortedDates, latestDates, thresholdPct } = ctx;
   const provider = providerForModel(model) ?? "unknown";
   const uncachedTokens = uncachedPromptTokens(acc.promptTokens, acc.cacheReadTokens, acc.cacheWriteTokens);
   const hitRate = hitRatePct(acc.promptTokens, acc.cacheReadTokens);
@@ -241,7 +243,7 @@ const buildModelRow = (model: string, acc: ModelAccumulator, ctx: ModelRowContex
     daily.every((d) => latestDates.has(d.date));
   const trend = isNew ? null : computeSplitTrend(daily, sortedDates);
   const deltaPct = trend?.deltaPct ?? null;
-  const estMissedSavings = estimateMissedSavings(uncachedTokens, netSavingsPerCachedToken);
+  const estMissedSavings = estimateMissedSavings(uncachedTokens, modelCacheSavingsRate(acc));
   const material = isMaterial(estMissedSavings);
   const dropped = trend !== null && trend.deltaPct <= -REGRESSION_DROP_THRESHOLD_PP;
   const isRegression = material && dropped && trend.recentCoverage < thresholdPct;
@@ -312,21 +314,12 @@ export function computePromptCachingAnalytics(
     }
   }
 
-  let totalCachedTokens = 0;
-  let totalRealizedSavings = 0;
-  for (const acc of byModel.values()) {
-    totalCachedTokens += acc.cacheReadTokens + acc.cacheWriteTokens;
-    totalRealizedSavings += acc.realizedSavings;
-  }
-  const netSavingsPerCachedToken = positiveCacheSavingsRate(totalCachedTokens, totalRealizedSavings);
-
   const latestDates = new Set(sortedDates.slice(-NEW_MODEL_MAX_ACTIVE_DAYS));
 
   const rowContext: ModelRowContext = {
     sortedDates,
     latestDates,
     thresholdPct,
-    netSavingsPerCachedToken,
   };
   const rows: ModelPromptCachingRow[] = [];
   for (const [model, acc] of byModel.entries()) {
@@ -343,6 +336,7 @@ export function computePromptCachingAnalytics(
   const totalCacheWriteTokens = rows.reduce((sum, r) => sum + r.cacheWriteTokens, 0);
   const totalUncachedTokens = rows.reduce((sum, r) => sum + r.uncachedTokens, 0);
   const totalEstMissedSavings = rows.reduce((sum, r) => sum + (r.estMissedSavings ?? 0), 0);
+  const totalRealizedSavings = [...byModel.values()].reduce((sum, acc) => sum + acc.realizedSavings, 0);
   const overallHitRate = hitRatePct(totalPromptTokens, totalCacheReadTokens);
 
   const overallDaily: ModelDailyHitRate[] = sortedDays.map((day) => {
@@ -392,11 +386,14 @@ export function computePromptCachingAnalytics(
     const uncached = uncachedPromptTokens(p, cr, cw);
     const dayBreakdown = day.breakdown?.[dimension] ?? {};
     let lowModels = 0;
-    for (const entry of Object.values(dayBreakdown)) {
+    for (const [model, entry] of Object.entries(dayBreakdown)) {
       const mp = entry.metrics.prompt_tokens ?? 0;
       const mcr = entry.metrics.cache_read_input_tokens ?? 0;
       const mcw = entry.metrics.cache_creation_input_tokens ?? 0;
-      const missedSavings = estimateMissedSavings(uncachedPromptTokens(mp, mcr, mcw), netSavingsPerCachedToken);
+      const missedSavings = estimateMissedSavings(
+        uncachedPromptTokens(mp, mcr, mcw),
+        modelCacheSavingsRate(byModel.get(model)),
+      );
       if (mp > 0 && isMaterial(missedSavings) && hitRatePct(mp, mcr + mcw) < thresholdPct) {
         lowModels += 1;
       }
