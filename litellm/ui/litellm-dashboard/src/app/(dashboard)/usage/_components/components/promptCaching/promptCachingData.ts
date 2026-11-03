@@ -200,11 +200,10 @@ interface ModelRowContext {
   sortedDates: readonly string[];
   latestDates: ReadonlySet<string>;
   thresholdPct: number;
-  netSavingsPerCachedToken: number | null;
 }
 
 const buildModelRow = (model: string, acc: ModelAccumulator, ctx: ModelRowContext): ModelPromptCachingRow => {
-  const { sortedDates, latestDates, thresholdPct, netSavingsPerCachedToken } = ctx;
+  const { sortedDates, latestDates, thresholdPct } = ctx;
   const provider = providerForModel(model) ?? "unknown";
   const uncachedTokens = uncachedPromptTokens(acc.promptTokens, acc.cacheReadTokens, acc.cacheWriteTokens);
   const hitRate = hitRatePct(acc.promptTokens, acc.cacheReadTokens);
@@ -227,6 +226,10 @@ const buildModelRow = (model: string, acc: ModelAccumulator, ctx: ModelRowContex
   const isRegression = deltaPct !== null && deltaPct <= -REGRESSION_DROP_THRESHOLD_PP;
   const isLow = hitRate < thresholdPct;
   const isFlagged = isLow || isRegression;
+  const netSavingsPerCachedToken = positiveCacheSavingsRate(
+    acc.cacheReadTokens + acc.cacheWriteTokens,
+    acc.realizedSavings,
+  );
   const estMissedSavings =
     netSavingsPerCachedToken !== null ? Number((uncachedTokens * netSavingsPerCachedToken).toFixed(2)) : null;
 
@@ -293,21 +296,12 @@ export function computePromptCachingAnalytics(
     }
   }
 
-  let totalCachedTokens = 0;
-  let totalRealizedSavings = 0;
-  for (const acc of byModel.values()) {
-    totalCachedTokens += acc.cacheReadTokens + acc.cacheWriteTokens;
-    totalRealizedSavings += acc.realizedSavings;
-  }
-  const netSavingsPerCachedToken = positiveCacheSavingsRate(totalCachedTokens, totalRealizedSavings);
-
   const latestDates = new Set(sortedDates.slice(-NEW_MODEL_MAX_ACTIVE_DAYS));
 
   const rowContext: ModelRowContext = {
     sortedDates,
     latestDates,
     thresholdPct,
-    netSavingsPerCachedToken,
   };
   const rows: ModelPromptCachingRow[] = [];
   for (const [model, acc] of byModel.entries()) {
@@ -324,6 +318,7 @@ export function computePromptCachingAnalytics(
   const totalCacheWriteTokens = rows.reduce((sum, r) => sum + r.cacheWriteTokens, 0);
   const totalUncachedTokens = rows.reduce((sum, r) => sum + r.uncachedTokens, 0);
   const totalEstMissedSavings = rows.reduce((sum, r) => sum + (r.estMissedSavings ?? 0), 0);
+  const totalRealizedSavings = [...byModel.values()].reduce((sum, acc) => sum + acc.realizedSavings, 0);
   const overallHitRate = hitRatePct(totalPromptTokens, totalCacheReadTokens);
 
   const overallDaily: ModelDailyHitRate[] = sortedDays.map((day) => {
