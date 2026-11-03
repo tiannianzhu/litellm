@@ -11,12 +11,14 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { formatNumberWithCommas } from "@/utils/dataUtils";
 import {
+  CACHE_LEAKAGE_SORT_COLUMNS,
   CacheLeakageDimension,
-  CacheLeakageRow,
+  CacheLeakageSort,
   computeCacheLeakage,
   leakageRowsFromKeyRows,
   netSavingsPerCachedToken,
   pct,
+  sortCacheLeakageRows,
   usd,
 } from "./costOptimizationUtils";
 import { DailyActivityRange } from "./useDailyActivityRange";
@@ -26,26 +28,16 @@ interface CacheLeakageCardProps {
   activity: DailyActivityRange;
 }
 
-const SORT_COLUMNS = [
-  "uncachedPromptTokens",
-  "cacheReadTokens",
-  "cacheWriteTokens",
-  "cacheHitRatio",
-  "potentialSavings",
-] as const;
-type SortColumn = (typeof SORT_COLUMNS)[number];
-const SORT_DIRS = ["asc", "desc"] as const;
-type SortDir = (typeof SORT_DIRS)[number];
-interface SortState {
-  column: SortColumn;
-  dir: SortDir;
-}
+type SortColumn = CacheLeakageSort["column"];
+type SortState = CacheLeakageSort;
+type SortDir = SortState["dir"];
 
+const SORT_DIRS: readonly SortDir[] = ["asc", "desc"];
 const DIMENSIONS: readonly CacheLeakageDimension[] = ["key", "model"];
 
 const LEAKAGE_URL_STATE = {
   leak_by: parseAsStringLiteral(DIMENSIONS).withDefault("key"),
-  leak_sort: parseAsStringLiteral(SORT_COLUMNS).withDefault("potentialSavings"),
+  leak_sort: parseAsStringLiteral(CACHE_LEAKAGE_SORT_COLUMNS).withDefault("potentialSavings"),
   leak_dir: parseAsStringLiteral(SORT_DIRS).withDefault("desc"),
 };
 
@@ -58,15 +50,6 @@ const NATURAL_DIR: Record<SortColumn, SortDir> = {
 };
 
 const flipped = (dir: SortDir): SortDir => (dir === "asc" ? "desc" : "asc");
-
-const compareRows = (a: CacheLeakageRow, b: CacheLeakageRow, sort: SortState): number => {
-  const av = a[sort.column];
-  const bv = b[sort.column];
-  if (av == null && bv == null) return 0;
-  if (av == null) return 1;
-  if (bv == null) return -1;
-  return sort.dir === "asc" ? av - bv : bv - av;
-};
 
 const InfoTooltip = ({ info }: { info: string }) => (
   <Tooltip>
@@ -118,16 +101,22 @@ const CacheLeakageCard: React.FC<CacheLeakageCardProps> = ({ activity }) => {
   const [{ leak_by: dimension, leak_sort: sortColumn, leak_dir: sortDir }, setLeakageState] =
     useQueryStates(LEAKAGE_URL_STATE);
   const sort = useMemo<SortState>(() => ({ column: sortColumn, dir: sortDir }), [sortColumn, sortDir]);
-  const leakageRate = useMemo(() => netSavingsPerCachedToken(results), [results]);
+  const leakageRate = useMemo(
+    () => (dimension === "key" ? netSavingsPerCachedToken(results) : null),
+    [dimension, results],
+  );
   const keyLeakage = useCacheLeakageKeys(activity, dimension === "key");
-  const unsortedRows = useMemo(
+  const { rows: unsortedRows, hasUsage } = useMemo(
     () =>
       dimension === "key"
-        ? leakageRowsFromKeyRows(keyLeakage.rows, leakageRate)
-        : computeCacheLeakage(results, "model").rows,
+        ? {
+            rows: leakageRowsFromKeyRows(keyLeakage.rows, leakageRate),
+            hasUsage: results.some((day) => Object.keys(day.breakdown?.api_keys ?? {}).length > 0),
+          }
+        : computeCacheLeakage(results, "model"),
     [dimension, keyLeakage.rows, leakageRate, results],
   );
-  const rows = useMemo(() => [...unsortedRows].sort((a, b) => compareRows(a, b, sort)), [unsortedRows, sort]);
+  const rows = useMemo(() => sortCacheLeakageRows(unsortedRows, sort), [unsortedRows, sort]);
   const rowsLoading = dimension === "key" ? keyLeakage.loading : loading;
 
   const onSort = (column: SortColumn) =>
@@ -148,10 +137,15 @@ const CacheLeakageCard: React.FC<CacheLeakageCardProps> = ({ activity }) => {
     dimension === "model"
       ? t("costOptimization.cacheLeakage.nouns.model")
       : t("costOptimization.cacheLeakage.nouns.key");
+  const emptyUsageMessage = hasUsage
+    ? t("costOptimization.cacheLeakage.noUncachedInput")
+    : t("costOptimization.cacheLeakage.empty", { noun: emptyNoun });
   const emptyMessage =
-    dimension === "key" && keyLeakage.failed
-      ? t("costOptimization.cacheLeakage.keyLoadFailed")
-      : t("costOptimization.cacheLeakage.empty", { noun: emptyNoun });
+    dimension === "key" && keyLeakage.failed ? t("costOptimization.cacheLeakage.keyLoadFailed") : emptyUsageMessage;
+  const savingsInfo =
+    dimension === "model"
+      ? t("costOptimization.cacheLeakage.columns.potentialSavings.infoModel")
+      : t("costOptimization.cacheLeakage.columns.potentialSavings.info");
 
   return (
     <TooltipProvider delay={300}>
@@ -221,7 +215,7 @@ const CacheLeakageCard: React.FC<CacheLeakageCardProps> = ({ activity }) => {
                   <SortableHead
                     column="potentialSavings"
                     label={t("costOptimization.cacheLeakage.columns.potentialSavings.label")}
-                    info={t("costOptimization.cacheLeakage.columns.potentialSavings.info")}
+                    info={savingsInfo}
                     sort={sort}
                     onSort={onSort}
                   />
@@ -258,7 +252,9 @@ const CacheLeakageCard: React.FC<CacheLeakageCardProps> = ({ activity }) => {
                     </TableCell>
                     <TableCell className="text-right tabular-nums">{pct(row.cacheHitRatio)}</TableCell>
                     <TableCell className="text-right tabular-nums">
-                      {row.potentialSavings == null ? "—" : usd(row.potentialSavings)}
+                      {row.potentialSavings == null
+                        ? t("costOptimization.cacheLeakage.cannotEstimate")
+                        : usd(row.potentialSavings)}
                     </TableCell>
                   </TableRow>
                 ))}

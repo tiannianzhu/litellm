@@ -60,7 +60,34 @@ export interface CacheLeakageRow {
 export interface CacheLeakageResult {
   rows: CacheLeakageRow[];
   netSavingsPerCachedToken: number | null;
+  hasUsage: boolean;
 }
+
+export const CACHE_LEAKAGE_SORT_COLUMNS = [
+  "uncachedPromptTokens",
+  "cacheReadTokens",
+  "cacheWriteTokens",
+  "cacheHitRatio",
+  "potentialSavings",
+] as const;
+export type CacheLeakageSortColumn = (typeof CACHE_LEAKAGE_SORT_COLUMNS)[number];
+
+export interface CacheLeakageSort {
+  column: CacheLeakageSortColumn;
+  dir: "asc" | "desc";
+}
+
+export const sortCacheLeakageRows = (rows: readonly CacheLeakageRow[], sort: CacheLeakageSort): CacheLeakageRow[] =>
+  [...rows].sort((a, b) => {
+    const av = a[sort.column];
+    const bv = b[sort.column];
+    if (av == null && bv == null) {
+      return sort.column === "potentialSavings" ? b.uncachedPromptTokens - a.uncachedPromptTokens : 0;
+    }
+    if (av == null) return 1;
+    if (bv == null) return -1;
+    return sort.dir === "asc" ? av - bv : bv - av;
+  });
 
 interface LeakageAccumulator {
   alias: string | null;
@@ -157,15 +184,11 @@ const toLeakageRow = (
   };
 };
 
-const sortAndLimit = (rows: CacheLeakageRow[], rate: number | null, limit: number): CacheLeakageRow[] =>
-  rows
-    .filter((row) => row.uncachedPromptTokens > 0)
-    .sort((x, y) =>
-      rate != null
-        ? (y.potentialSavings ?? 0) - (x.potentialSavings ?? 0)
-        : y.uncachedPromptTokens - x.uncachedPromptTokens,
-    )
-    .slice(0, limit);
+const sortAndLimit = (rows: CacheLeakageRow[], limit: number): CacheLeakageRow[] =>
+  sortCacheLeakageRows(
+    rows.filter((row) => row.uncachedPromptTokens > 0),
+    { column: "potentialSavings", dir: "desc" },
+  ).slice(0, limit);
 
 export const leakageRowsFromKeyRows = (
   rows: readonly KeySpendActivityRow[],
@@ -183,7 +206,6 @@ export const leakageRowsFromKeyRows = (
       };
       return toLeakageRow(row.api_key, metrics, rate, "key");
     }),
-    rate,
     limit,
   );
 
@@ -202,15 +224,20 @@ export const computeCacheLeakage = (
     { cachedTokens: 0, realizedCachingSavings: 0 },
   );
   const netSavingsPerCachedToken = netCacheSavingsRate(totals.cachedTokens, totals.realizedCachingSavings);
-  const rate = positiveCacheSavingsRate(totals.cachedTokens, totals.realizedCachingSavings);
+  const portfolioRate = positiveCacheSavingsRate(totals.cachedTokens, totals.realizedCachingSavings);
 
-  const rows = sortAndLimit(
-    [...byEntity.entries()].map(([id, a]) => toLeakageRow(id, a, rate, dimension)),
-    rate,
-    limit,
-  );
-
-  return { rows, netSavingsPerCachedToken };
+  const rows: CacheLeakageRow[] = [...byEntity.entries()].map(([id, a]) => {
+    const entityRate =
+      dimension === "model"
+        ? positiveCacheSavingsRate(a.cacheReadTokens + a.cacheCreationTokens, a.realizedCachingSavings)
+        : portfolioRate;
+    return toLeakageRow(id, a, entityRate, dimension);
+  });
+  return {
+    rows: sortAndLimit(rows, limit),
+    netSavingsPerCachedToken,
+    hasUsage: byEntity.size > 0,
+  };
 };
 
 export interface DailyToolSpendPoint {

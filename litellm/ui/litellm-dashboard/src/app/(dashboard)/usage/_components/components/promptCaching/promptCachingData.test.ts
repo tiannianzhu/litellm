@@ -145,7 +145,7 @@ describe("computePromptCachingAnalytics", () => {
     expect(hydrogen.isFlagged).toBe(true);
     expect(hydrogen.hitRate).toBe(1.8);
     expect(hydrogen.topKeys[0]?.keyAlias).toBe("prod-search-agent");
-    expect(hydrogen.estMissedSavings).toBeGreaterThan(0);
+    expect(hydrogen.estMissedSavings).toBeNull();
 
     const flash = analytics.rows[1];
     expect(flash.isRegression).toBe(true);
@@ -240,13 +240,17 @@ describe("computePromptCachingAnalytics", () => {
     expect(analytics.flaggedRows).toEqual([]);
   });
 
-  it("suppresses alerts when estimated missed savings round below one dollar", () => {
+  it("suppresses alerts when a model's estimated missed savings round below one dollar", () => {
     const day = makeDay("2026-11-25", {
       benchmark: {
-        metrics: { prompt_tokens: 1_000_000, cache_read_input_tokens: 1_000_000, prompt_caching_savings_spend: 10 },
+        metrics: { prompt_tokens: 1_000_000, cache_read_input_tokens: 1_000_000, prompt_caching_savings_spend: 100 },
       },
-      "under-one-dollar": { metrics: { prompt_tokens: 8_000 } },
-      "one-dollar": { metrics: { prompt_tokens: 100_000 } },
+      "under-one-dollar": {
+        metrics: { prompt_tokens: 9_000, cache_read_input_tokens: 1_000, prompt_caching_savings_spend: 0.01 },
+      },
+      "one-dollar": {
+        metrics: { prompt_tokens: 101_000, cache_read_input_tokens: 1_000, prompt_caching_savings_spend: 0.01 },
+      },
     });
 
     const analytics = computePromptCachingAnalytics([day]);
@@ -298,7 +302,7 @@ describe("computePromptCachingAnalytics", () => {
     expect(computePromptCachingAnalytics([day], "models").rows[0]?.model).toBe("deployment");
   });
 
-  it("should agree with cost optimization on blended savings and uncached tokens", () => {
+  it("should agree with cost optimization on per-model savings and uncached tokens", () => {
     const days = [
       makeDay("2026-11-25", {
         cached: {
@@ -307,6 +311,13 @@ describe("computePromptCachingAnalytics", () => {
             cache_read_input_tokens: 800,
             cache_creation_input_tokens: 200,
             prompt_caching_savings_spend: 2,
+          },
+        },
+        "cached-at-a-different-rate": {
+          metrics: {
+            prompt_tokens: 1000,
+            cache_read_input_tokens: 500,
+            prompt_caching_savings_spend: 3,
           },
         },
         uncached: { metrics: { prompt_tokens: 500 } },
@@ -321,7 +332,7 @@ describe("computePromptCachingAnalytics", () => {
       expect(row.hitRate).toBe((existing?.cacheHitRatio ?? 0) * 100);
       expect(row.estMissedSavings).toBe(existing?.potentialSavings);
     }
-    expect(analytics.summary.totalEstMissedSavings).toBe(3);
+    expect(analytics.summary.totalEstMissedSavings).toBe(5);
   });
 
   it.each([0, -1])("should leave estimates unavailable when net savings are %s", (savings) => {

@@ -5348,7 +5348,8 @@
         },
         "potentialSavings": {
           "label": "Est. potential savings",
-          "info": "Estimated savings if this uncached input used prompt caching: uncached input tokens times what your cached traffic already nets per cached token (realized cache savings, after write premiums, ÷ cache read and write tokens). Shows a dash when caching is not currently saving anything overall."
+          "info": "Estimated from cached traffic across all keys: net cache savings after write premiums, divided by cache read and write tokens. Shown as “Cannot estimate” when caching is not currently net positive or there is no cache sample.",
+          "infoModel": "Estimated from this model's own cached traffic: net cache savings after write premiums, divided by this model's cache read and write tokens. Shown as “Cannot estimate” when this model has no cache sample or caching is not currently net positive."
         }
       },
       "uncachedOfTotal": "{{uncached}} / {{total}}",
@@ -5359,11 +5360,13 @@
         "virtualKey": "Virtual Key"
       },
       "keyLoadFailed": "Could not load key usage for this range.",
+      "noUncachedInput": "No uncached input tokens in this range.",
+      "cannotEstimate": "Cannot estimate",
       "empty": "No {{noun}} usage in this range.",
       "title": "Cache leakage by {{dimension}}",
       "descriptions": {
         "key": "Up to 10 keys with uncached input from the top 20 candidate keys by non-cache-read input, ranked by estimated potential savings (or uncached input when overall caching is not net positive). Cache hit rate is the share of input tokens read from the provider cache, separate from cache writes; keys with all writes and no uncached input are excluded. Potential savings is an estimate.",
-        "model": "Top 10 models with uncached input, ranked by estimated potential savings (or uncached input when overall caching is not net positive). Cache hit rate is the share of input tokens read from the provider cache, separate from cache writes; models with all writes and no uncached input are excluded. Potential savings is an estimate."
+        "model": "Top 10 models with uncached input, ranked by each model's estimated savings. Models without an estimate follow, ranked by uncached input. Cache hit rate is the share of input tokens read from the provider cache, separate from cache writes; models with all writes and no uncached input are excluded. Potential savings is an estimate."
       },
       "tabs": {
         "byKey": "By Virtual Key",
