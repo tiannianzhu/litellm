@@ -14,6 +14,7 @@ interface UsageOverviewProps {
   results: readonly DailyData[];
   totals: OverviewTotals;
   loading: boolean;
+  usageFailed: boolean;
   requestCountsPending: boolean;
   budget: number | null;
   promptCachingAlert?: ReactNode;
@@ -29,6 +30,7 @@ export default function UsageOverview({
   results,
   totals,
   loading,
+  usageFailed,
   requestCountsPending,
   promptCachingAlert,
   subscriptionCosts,
@@ -47,6 +49,7 @@ export default function UsageOverview({
         results={results}
         totals={totals}
         loading={loading}
+        usageFailed={usageFailed}
         requestCountsPending={requestCountsPending}
         budget={budget}
         spendDetails={<SpendDisplayCurrency usdSpend={totals.spend} loading={loading} />}
