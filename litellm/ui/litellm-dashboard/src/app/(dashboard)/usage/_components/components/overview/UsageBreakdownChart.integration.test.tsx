@@ -66,7 +66,7 @@ describe("UsageBreakdownChart", () => {
     expect(screen.getByRole("radio", { name: "Log" })).toBeChecked();
 
     await user.click(screen.getByRole("radio", { name: "Requests" }));
-    expect(screen.getByText("Weekly requests by model (top 8, rest grouped as Other)")).toBeInTheDocument();
+    expect(screen.getByText("Weekly recorded calls by model (top 8, rest grouped as Other)")).toBeInTheDocument();
     expect(within(screen.getByRole("listitem")).getByText("3")).toBeInTheDocument();
     expect(screen.queryByText("800")).not.toBeInTheDocument();
   });

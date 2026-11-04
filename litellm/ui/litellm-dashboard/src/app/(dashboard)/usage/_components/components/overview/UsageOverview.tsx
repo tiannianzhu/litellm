@@ -16,6 +16,7 @@ interface UsageOverviewProps {
   results: readonly DailyData[];
   totals: OverviewTotals;
   loading: boolean;
+  usageFailed: boolean;
   requestCountsPending: boolean;
   ownBudget?: number | null;
   onOpenModels: () => void;
@@ -36,6 +37,7 @@ export default function UsageOverview({
   results,
   totals,
   loading,
+  usageFailed,
   requestCountsPending,
   ownBudget,
   promptCachingAlert,
@@ -66,6 +68,7 @@ export default function UsageOverview({
           results={results}
           totals={totals}
           loading={loading}
+          usageFailed={usageFailed}
           requestCountsPending={requestCountsPending}
           budget={ownBudget ?? null}
           showBudgetHint={ownBudget !== undefined}

@@ -406,8 +406,13 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
   );
 
   const totals = useMemo(
-    () => overviewTotals(userSpendData.metadata, gatewayActivity),
-    [userSpendData.metadata, gatewayActivity],
+    () =>
+      overviewTotals(
+        userSpendData.metadata,
+        gatewayActivity,
+        startTime && endTime ? { start: startTime, end: endTime } : undefined,
+      ),
+    [userSpendData.metadata, gatewayActivity, startTime, endTime],
   );
   const openModels = () => void setUrlParams(usageTabPatch("models"));
   const openKeys = () => void setUrlParams(usageTabPatch("keys"));
@@ -700,6 +705,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       results={sortedDailyResults}
                       totals={totals}
                       loading={loading}
+                      usageFailed={aggregatedFailed}
                       requestCountsPending={requestCountsPending}
                       ownBudget={
                         currentUser && effectiveUserId !== null && effectiveUserId === userID
