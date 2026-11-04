@@ -16544,19 +16544,19 @@
       },
       "rateViews": {
         "total": "总计",
-        "status": "按状态码"
+        "status": "按错误码"
       },
       "entities": {
-        "title": "按身份统计失败请求",
-        "subtitle": "按失败请求数排列的密钥、团队、用户与模型",
+        "title": "按身份统计失败调用",
+        "subtitle": "按已记录的失败调用数排列的密钥、团队、用户与模型",
         "groupByLabel": "分组维度",
-        "empty": "此时间范围内无存在失败请求的{{entities}}",
-        "tableLabel": "按失败请求数排序的{{entities}}",
+        "empty": "此时间范围内没有记录到失败调用的{{entities}}",
+        "tableLabel": "按已记录的失败调用数排序的{{entities}}",
         "columns": {
-          "requests": "请求",
+          "requests": "已记录调用",
           "failed": "失败",
-          "errorRate": "错误率",
-          "topStatus": "主要状态码"
+          "errorRate": "失败率",
+          "topStatus": "主要错误码"
         }
       },
       "statusLabels": {
@@ -16605,22 +16605,22 @@
         "authFailures": "认证或权限失败（401/403）"
       },
       "rateChart": {
-        "title": "错误率趋势",
-        "subtitle": "每日失败请求占全部请求的比例",
+        "title": "已记录调用的失败率趋势",
+        "subtitle": "每日失败调用占全部已记录调用的比例",
         "viewLabel": "显示"
       },
       "statusChart": {
-        "title": "按状态码统计失败请求",
-        "subtitle": "按天统计，按 HTTP 状态码堆叠",
-        "totalLabel": "失败",
-        "legendLabel": "图表中的状态码"
+        "title": "按错误码统计失败调用",
+        "subtitle": "按天统计，按错误码堆叠",
+        "totalLabel": "已记录的失败调用数",
+        "legendLabel": "图表中的错误码"
       },
       "statusList": {
-        "title": "按状态码",
-        "subtitle": "占全部失败请求的比例",
-        "listLabel": "按状态码统计失败请求"
+        "title": "按错误码",
+        "subtitle": "占全部已记录失败调用的比例",
+        "listLabel": "按错误码统计失败调用"
       },
-      "inspectInLogs": "在日志中查看失败请求"
+      "inspectInLogs": "在日志中查看已记录的失败调用"
     },
     "subscriptionCost": {
       "attributionRule": "订阅费按月度计费周期计入：开始日期落在所选日期范围内的每个计费周期计入一次。固定成本与按用量计费的费用分开列示，绝不会计入其中，也不会计入密钥或团队费用以及预算。",
